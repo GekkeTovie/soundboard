@@ -299,17 +299,47 @@ export function defaultSettings(): Settings {
 /** How the deck connection stands; keep in sync with electron/deck.ts. */
 export type DeckStatus = 'off' | 'busy' | 'missing' | 'connected' | 'error';
 
+/** One deck model as the window sees it; keep in sync with electron/deck-models.ts. */
+export type DeckModelInfo = {
+  id: string;
+  name: string;
+  protocol: 'streamdock' | 'elgato' | 'elgato-mini' | 'elgato-original';
+  keys: number;
+  cols: number;
+  rows: number;
+  side: number;
+  encoders: number;
+  strip: number;
+  pedals: number;
+  image: number;
+  rotation: 0 | 90 | 180 | 270;
+  /** True only when this model was tried on the real device. */
+  tested: boolean;
+  source: string;
+  note: string;
+};
+
 export type DeckSnapshot = {
   enabled: boolean;
   status: DeckStatus;
   message: string;
   device: { name: string; serial: string } | null;
+  /** The model the page draws and the deck talks to. */
+  model: DeckModelInfo;
+  /** Every model the page can show, so the drawing also works with no deck. */
+  models: DeckModelInfo[];
+  /** True when the model came from the page or from deck.json, not from a cable. */
+  chosen: boolean;
   /** Sound id per screen key, or '' for a free slot. */
   slots: string[];
   /** Sound id per side key, or '' for its normal job. */
   side: string[];
   /** Sound id per encoder press, or '' for its normal job. */
   encoders: string[];
+  /** Sound id per touch strip part. */
+  strip: string[];
+  /** Sound id per pedal. */
+  pedals: string[];
   selected: number;
   /** How often a held control starts its sound again, in milliseconds. */
   repeatMs: number;
@@ -319,6 +349,8 @@ export type DeckSnapshot = {
 export type DeckAction =
   | { type: 'press'; control: string; soundId: string }
   | { type: 'release'; control: string }
+  /** One short play, for a touch on the strip: no hold, no repeat. */
+  | { type: 'tap'; control: string; soundId: string }
   | { type: 'stopAll' }
   | { type: 'volume'; target: 'sounds' | 'master'; delta: number }
   | { type: 'mute'; target: 'sounds' | 'master' }
@@ -330,11 +362,13 @@ export interface Api {
   setDeckEnabled(enabled: boolean): Promise<DeckSnapshot>;
   /** Points one key, side key or encoder at a sound, or at nothing. */
   setDeckControl(
-    kind: 'key' | 'side' | 'encoder',
+    kind: 'key' | 'side' | 'encoder' | 'strip' | 'pedal',
     index: number,
     soundId: string,
   ): Promise<DeckSnapshot>;
   selectDeckSlot(slot: number): Promise<DeckSnapshot>;
+  /** Shows another deck model on the page, also when no deck is plugged in. */
+  setDeckModel(id: string): Promise<DeckSnapshot>;
   setDeckImages(images: { slot: number; data: string }[]): Promise<void>;
   /** Feeds one deck report, for a live check without a finger. */
   injectDeckReport(bytes: number[]): Promise<boolean>;

@@ -2,8 +2,11 @@
  * The deck, for the main process.
  *
  * Sidetone only takes the deck when the user switches it on. The vendor app
- * ("Stream Dock AJAZZ") drives the same hardware, so Sidetone checks for it first
- * and steps back instead of fighting over the device.
+ * ("Stream Dock AJAZZ", "Stream Deck") drives the same hardware, so Sidetone
+ * checks for those first and steps back instead of fighting over the device.
+ *
+ * Every model in `deck-models.ts` is looked for by its USB ids. With no deck on
+ * the cable the page still works: it shows the model that is chosen by hand.
  */
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -13,22 +16,27 @@ import {
   defaultDeckState,
   isControlKind,
   normalizeDeckState,
+  resizeState,
   setControlSound,
+  shapeOf,
   type DeckAction,
   type DeckControlKind,
+  type DeckShape,
   type DeckState,
 } from './deck-actions.js';
+import { allModelInfo, defaultModel, findDeckModel, modelById, modelInfo } from './deck-models.js';
+import type { DeckModel, DeckModelInfo } from './deck-models.js';
 import {
-  brightnessReport,
-  clearReports,
-  commitReport,
-  decodeDeckReport,
-  findDeckModel,
-  imageReports,
-  initReports,
-  SLOT_COUNT,
-  type DeckModel,
+  brightnessWrites,
+  clearWrites,
+  commitWrites,
+  decodeDeckReports,
+  imageWrites,
+  initWrites,
+  type DeckWrite,
 } from './deck-protocol.js';
+
+export type { DeckModelInfo };
 
 export type DeckStatus = 'off' | 'busy' | 'missing' | 'connected' | 'error';
 
@@ -38,12 +46,22 @@ export type DeckSnapshot = {
   status: DeckStatus;
   message: string;
   device: { name: string; serial: string } | null;
+  /** The model the page draws and the deck talks to. */
+  model: DeckModelInfo;
+  /** Every model the page can show, so the drawing also works with no deck. */
+  models: DeckModelInfo[];
+  /** True when the model came from the page or from deck.json, not from a cable. */
+  chosen: boolean;
   /** Sound id per screen key, or `''` for a free slot. */
   slots: string[];
-  /** Sound id per side key, or `''` for its normal job. */
+  /** Sound id per button beside the keys, or `''` for its normal job. */
   side: string[];
   /** Sound id per encoder press, or `''` for its normal job. */
   encoders: string[];
+  /** Sound id per touch strip part. */
+  strip: string[];
+  /** Sound id per pedal. */
+  pedals: string[];
   selected: number;
   /** How often a held control starts its sound again, in milliseconds. */
   repeatMs: number;
@@ -66,14 +84,22 @@ export type HidApi = {
 
 export type HidHandle = {
   write(data: Buffer): number;
+  /** Feature reports, for Elgato brightness. Not every platform offers it. */
+  sendFeatureReport?(data: Buffer): number;
   close(): void;
   on(event: 'data', listener: (data: Buffer) => void): void;
   on(event: 'error', listener: (error: Error) => void): void;
   removeAllListeners(): void;
 };
 
-/** Programs that drive this deck. Sidetone leaves the deck alone while one runs. */
-const VENDOR_PROCESSES = ['Stream Dock AJAZZ.exe', 'StreamDock.exe', 'StreamDock AJAZZ.exe'];
+/** Programs that drive these decks. Sidetone leaves the deck alone while one runs. */
+const VENDOR_PROCESSES = [
+  'Stream Dock AJAZZ.exe',
+  'StreamDock.exe',
+  'StreamDock AJAZZ.exe',
+  'StreamDeck.exe',
+  'Elgato Stream Deck.exe',
+];
 const RETRY_MS = 15000;
 const BRIGHTNESS = 80;
 
@@ -86,14 +112,21 @@ export type DeckOptions = {
   /** A test can hand in its own HID module and its own vendor-app check. */
   hid?: HidApi | null;
   vendorRunning?: () => boolean;
+  /**
+   * Turns one `data:image/…` picture into what the model takes on the wire: a
+   * JPEG, or a BMP for the Mini and the 2017 deck. Without it, no picture is sent.
+   */
+  encodePicture?(model: DeckModel, dataUrl: string): Buffer | null;
 };
 
 export type DeckController = {
   snapshot(): DeckSnapshot;
   setEnabled(enabled: boolean): DeckSnapshot;
-  /** Points one key, side key or encoder at a sound, or at nothing. */
+  /** Points one control at a sound, or at nothing. */
   setControl(kind: DeckControlKind, index: number, soundId: string): DeckSnapshot;
   selectSlot(slot: number): DeckSnapshot;
+  /** Shows another model on the page; opens it when that model is on the cable. */
+  setModel(id: string): DeckSnapshot;
   /**
    * Feeds one report the way the device would. Only a live check needs this:
    * a finger on the deck is not always there, and the report is decoded by the
@@ -113,7 +146,7 @@ export function deckStatePath(userData: string): string {
 
 export function readDeckState(file: string): DeckState {
   try {
-    return normalizeDeckState(JSON.parse(fs.readFileSync(file, 'utf8')));
+    return normalizeDeckState(JSON.parse(fs.readFileSync(file, 'utf8')), defaultModel());
   } catch {
     return defaultDeckState();
   }
@@ -161,24 +194,32 @@ function vendorRunning(): boolean {
 export function createDeck(options: DeckOptions): DeckController {
   const file = deckStatePath(options.userData);
   let state = readDeckState(file);
-  let model: DeckModel | null = null;
+  let model: DeckModel = modelById(state.model) ?? defaultModel();
   let device: HidHandle | null = null;
   let status: DeckStatus = state.enabled ? 'missing' : 'off';
   let message = state.enabled ? 'Looking for a deck…' : 'The deck is off.';
   let serial = '';
+  let chosen = true;
   let retry: NodeJS.Timeout | null = null;
   const shown = new Map<number, string>();
   /** Controls that are down right now, so a doubled report is not a new press. */
   const down = new Set<string>();
+
+  const shape = (): DeckShape => shapeOf(model);
 
   const snapshot = (): DeckSnapshot => ({
     enabled: state.enabled,
     status,
     message,
     device: model && status === 'connected' ? { name: model.name, serial } : null,
+    model: modelInfo(model),
+    models: allModelInfo(),
+    chosen: chosen && status !== 'connected',
     slots: [...state.slots],
     side: [...state.side],
     encoders: [...state.encoders],
+    strip: [...state.strip],
+    pedals: [...state.pedals],
     selected: state.selected,
     repeatMs: state.repeatMs,
   });
@@ -189,6 +230,21 @@ export function createDeck(options: DeckOptions): DeckController {
 
   function persist(): void {
     writeDeckState(file, state);
+  }
+
+  /** Switches to another model, keeping the assignments that still fit. */
+  function useModel(next: DeckModel, fromCable: boolean): void {
+    if (next.id === model.id) {
+      chosen = !fromCable;
+      return;
+    }
+    model = next;
+    chosen = !fromCable;
+    state = { ...resizeState(state, shapeOf(next)), model: next.id, selected: 0 };
+    persist();
+    shown.clear();
+    down.clear();
+    options.log(`[deck] model: ${next.name}${fromCable ? '' : ' (chosen)'}`);
   }
 
   function scheduleRetry(): void {
@@ -204,7 +260,6 @@ export function createDeck(options: DeckOptions): DeckController {
   function closeDevice(): void {
     const current = device;
     device = null;
-    model = null;
     serial = '';
     shown.clear();
     down.clear();
@@ -217,32 +272,44 @@ export function createDeck(options: DeckOptions): DeckController {
     }
   }
 
-  function writeAll(reports: Buffer[]): void {
+  function send(writes: DeckWrite[]): void {
     if (!device) return;
-    for (const report of reports) device.write(report);
+    for (const write of writes) {
+      try {
+        if (write.kind === 'feature') {
+          if (typeof device.sendFeatureReport === 'function') device.sendFeatureReport(write.data);
+          continue;
+        }
+        device.write(write.data);
+      } catch (error) {
+        options.log(`[deck] write failed: ${(error as Error).message}`);
+      }
+    }
   }
 
   function handleInput(data: Buffer): void {
-    const input = decodeDeckReport(data);
-    if (!input) return;
-    const action = actionForInput(input, state);
-    if (!action) return;
-    if (action.type === 'press') {
-      if (down.has(action.control)) return;
-      down.add(action.control);
-      options.log(`[deck] ${action.control} press`);
-    } else if (action.type === 'release') {
-      if (!down.delete(action.control)) return;
-      options.log(`[deck] ${action.control} release`);
+    for (const input of decodeDeckReports(model, data)) {
+      const action = actionForInput(input, state, shape());
+      if (!action) continue;
+      if (action.type === 'press') {
+        if (down.has(action.control)) continue;
+        down.add(action.control);
+        options.log(`[deck] ${action.control} press`);
+      } else if (action.type === 'release') {
+        if (!down.delete(action.control)) continue;
+        options.log(`[deck] ${action.control} release`);
+      } else if (action.type === 'tap') {
+        options.log(`[deck] ${action.control} tap`);
+      }
+      if (action.type === 'select') {
+        state = { ...state, selected: action.slot };
+        persist();
+        emit();
+        continue;
+      }
+      if (action.type === 'stopAll') options.log('[deck] stop all');
+      options.onAction(action);
     }
-    if (action.type === 'select') {
-      state = { ...state, selected: action.slot };
-      persist();
-      emit();
-      return;
-    }
-    if (action.type === 'stopAll') options.log('[deck] stop all');
-    options.onAction(action);
   }
 
   const checkVendor = options.vendorRunning ?? vendorRunning;
@@ -284,8 +351,20 @@ export function createDeck(options: DeckOptions): DeckController {
       for (const info of hid.devices()) {
         const candidate = findDeckModel(info.vendorId, info.productId);
         if (!candidate) continue;
-        const control = candidate.control;
-        if (info.usagePage !== control.usagePage || info.usage !== control.usage) continue;
+        if (!info.path) continue;
+        // A device can offer more than one interface; the vendor page is the
+        // one that takes commands. Without a hint, the first one wins.
+        if (candidate.control && info.usagePage === undefined) {
+          found = { model: candidate, info };
+          break;
+        }
+        if (candidate.control) {
+          if (info.usagePage === candidate.control.usagePage && info.usage === candidate.control.usage) {
+            found = { model: candidate, info };
+            break;
+          }
+          continue;
+        }
         found = { model: candidate, info };
         break;
       }
@@ -296,7 +375,8 @@ export function createDeck(options: DeckOptions): DeckController {
     if (!found) {
       closeDevice();
       status = 'missing';
-      message = 'No deck found. Plug it in and Sidetone tries again in a moment.';
+      chosen = true;
+      message = 'No deck found. The drawing below shows the model you pick, so you can set it up without the deck.';
       emit();
       scheduleRetry();
       return;
@@ -320,44 +400,43 @@ export function createDeck(options: DeckOptions): DeckController {
         }
       });
 
+      useModel(found.model, true);
       device = handle;
-      model = found.model;
       serial = (found.info.serialNumber ?? '').trim();
-      writeAll(initReports(found.model));
-      writeAll([brightnessReport(found.model, BRIGHTNESS)]);
-      writeAll(clearReports(found.model));
+      send(initWrites(model));
+      send(brightnessWrites(model, BRIGHTNESS));
+      send(clearWrites(model));
       shown.clear();
       status = 'connected';
-      message = `${found.model.name} is ready.`;
-      options.log(`[deck] connected: ${found.model.name} ${serial}`);
+      message = `${model.name} is ready.`;
+      options.log(`[deck] connected: ${model.name} ${serial}`);
       emit();
     } catch (error) {
       closeDevice();
       status = 'error';
-      message = 'The deck could not be opened. Close the Stream Dock app and try again.';
+      message = 'The deck could not be opened. Close the Stream Deck app and try again.';
       options.log(`[deck] open failed: ${(error as Error).message}`);
       emit();
     }
   }
 
   function pushImage(slot: number, data: string): void {
-    if (status !== 'connected' || !device || !model) return;
-    if (!Number.isInteger(slot) || slot < 0 || slot >= SLOT_COUNT) return;
+    if (status !== 'connected' || !device) return;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= model.keys) return;
     if (shown.get(slot) === data) return;
+    if (!options.encodePicture) return;
 
-    const comma = data.indexOf(',');
-    if (!data.startsWith('data:') || comma < 0) return;
-    let jpeg: Buffer;
+    let payload: Buffer | null = null;
     try {
-      jpeg = Buffer.from(data.slice(comma + 1), 'base64');
+      payload = options.encodePicture(model, data);
     } catch {
-      return;
+      payload = null;
     }
-    if (!jpeg.length) return;
+    if (!payload || !payload.length) return;
 
     try {
-      writeAll(imageReports(model, slot, jpeg));
-      writeAll([commitReport(model)]);
+      send(imageWrites(model, slot, payload));
+      send(commitWrites(model));
       shown.set(slot, data);
     } catch (error) {
       options.log(`[deck] image for key ${slot + 1} failed: ${(error as Error).message}`);
@@ -398,13 +477,21 @@ export function createDeck(options: DeckOptions): DeckController {
     },
     setControl(kind: DeckControlKind, index: number, soundId: string): DeckSnapshot {
       if (!isControlKind(kind)) return snapshot();
-      const next = setControlSound(state, kind, index, soundId);
+      const next = setControlSound(state, kind, index, soundId, shape());
       if (next === state) return snapshot();
       state = next;
       persist();
       // A screen key only needs a repaint; the other controls show no picture.
       if (kind === 'key') shown.delete(index);
       emit();
+      return snapshot();
+    },
+    setModel(id: string): DeckSnapshot {
+      const next = modelById(id);
+      if (!next) return snapshot();
+      useModel(next, false);
+      if (state.enabled) connect();
+      else emit();
       return snapshot();
     },
     receive(data: Buffer): void {
@@ -415,7 +502,7 @@ export function createDeck(options: DeckOptions): DeckController {
       }
     },
     selectSlot(slot: number): DeckSnapshot {
-      const next = Math.min(SLOT_COUNT - 1, Math.max(0, Math.trunc(slot)));
+      const next = Math.min(Math.max(0, shape().keys - 1), Math.max(0, Math.trunc(slot)));
       if (next === state.selected) return snapshot();
       state = { ...state, selected: next };
       persist();

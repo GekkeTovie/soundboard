@@ -6,6 +6,7 @@ const api = {
   setDeckEnabled: (enabled: boolean) => ipcRenderer.invoke('deck:setEnabled', enabled),
   setDeckControl: (kind: string, index: number, soundId: string) =>
     ipcRenderer.invoke('deck:setControl', { kind, index, soundId }),
+  setDeckModel: (id: string) => ipcRenderer.invoke('deck:setModel', id),
   selectDeckSlot: (slot: number) => ipcRenderer.invoke('deck:select', slot),
   setDeckImages: (images: { slot: number; data: string }[]) => ipcRenderer.invoke('deck:images', images),
   injectDeckReport: (bytes: number[]) => ipcRenderer.invoke('deck:inject', bytes),
