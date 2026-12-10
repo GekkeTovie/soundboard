@@ -87,7 +87,10 @@ export type Settings = {
   recordChannel: RecordChannel;
   /** Keep the app in the tray when the window is closed. */
   closeToTray: boolean;
-  /** Start with Windows. Off unless the user opts in. */
+  /**
+   * Start at login: the Windows Run key, or on Linux ~/.config/autostart/sidetone.desktop.
+   * Off unless the user opts in.
+   */
   openAtLogin: boolean;
 };
 

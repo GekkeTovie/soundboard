@@ -265,7 +265,7 @@ docker run --rm -e DISTRO=ubuntu -e TARGET=source -e PHASE=full \
   bash /src/tests/containers/linux-functional.sh
 
 docker run --rm --privileged --device /dev/fuse -e DISTRO=ubuntu \
-  -e TARGET=appimage -e FUSE_MODE=mount -e APPIMAGE=/out/Sidetone-1.0.6.AppImage \
+  -e TARGET=appimage -e FUSE_MODE=mount -e APPIMAGE=/out/Sidetone-1.0.7.AppImage \
   -v "$PWD":/src:ro -v "$PWD/out":/out sbl-ubuntu \
   bash /src/tests/containers/linux-functional.sh
 
@@ -273,6 +273,22 @@ docker run --rm -e DISTRO=ubuntu -e TARGET=source -e PHASE=wayland \
   -v "$PWD":/src:ro -v "$PWD/out":/out sbl-ubuntu \
   bash /src/tests/containers/linux-wayland.sh
 ```
+
+The FUSE banner and the login switch have their own harness, one case per container:
+
+```bash
+DISTRO=ubuntu CASES="mount extract moved" bash src/tests/containers/run-login-matrix.sh
+DISTRO=arch   CASES="mount extract disabled" bash src/tests/containers/run-login-matrix.sh
+DISTRO=debian CASES=extract bash src/tests/containers/run-login-matrix.sh
+```
+
+`run-login-matrix.sh` starts one container per case; the `mount` case gets
+`--privileged --device /dev/fuse`, every other case runs without it and with the distro's
+FUSE 2 package removed. `linux-login.sh` prepares the container, starts Xvfb and the app,
+and `fuse-login.mjs` reads `window.api.fuseStatus()`, the banner element and the switch
+through the DevTools protocol. The shell then reads the autostart file, runs
+`desktop-file-validate`, and starts the file's own `Exec` line to show that the app opens at
+login. The `moved` case copies the AppImage to `~/Apps`, so it expects a fresh container.
 
 `linux-functional.sh` starts Xvfb, PulseAudio with a `Soundboard` null sink, seeds three
 tones and a library, starts a tray host and a StatusNotifierWatcher, launches the app with
@@ -294,35 +310,128 @@ file carries Electron, so the target machine needs no Node.js. It is the same ve
 name as the Windows installer.
 
 ```bash
-chmod +x Sidetone-1.0.6.AppImage
-./Sidetone-1.0.6.AppImage
+chmod +x Sidetone-1.0.7.AppImage
+./Sidetone-1.0.7.AppImage
 ```
 
-**FUSE is required.** The AppImage mounts itself with FUSE, and the package has a different
-name per distro:
+**FUSE is required to mount.** The AppImage mounts itself with FUSE 2, and the package that
+carries that library has a different name per distro:
 
-| Distro | Packages | Install |
+| Distro | Package | Install |
 | --- | --- | --- |
-| Ubuntu 24.04 | `libfuse2t64` and `fuse` | `sudo apt install libfuse2t64 fuse` |
-| Debian 12 | `fuse` (pulls `libfuse2`) | `sudo apt install fuse` |
+| Ubuntu 24.04 and newer | `libfuse2t64` | `sudo apt install libfuse2t64` |
+| Ubuntu 22.04 and older | `libfuse2` | `sudo apt install libfuse2` |
+| Debian 13 and newer | `libfuse2t64` | `sudo apt install libfuse2t64` |
+| Debian 12 | `libfuse2` | `sudo apt install libfuse2` |
 | Arch Linux | `fuse2` | `sudo pacman -S fuse2` |
+| Fedora | `fuse-libs` | `sudo dnf install fuse-libs` |
 
-The library alone is not enough: the AppImage runtime also calls `fusermount`, which comes
-from the `fuse` package on Debian and Ubuntu and from `fuse2` on Arch.
+Do not install the package that is only called `fuse` on Ubuntu or Debian to fix this; that
+is FUSE 1 and the AppImage documentation warns that it can break the system.
 
-Without FUSE the AppImage stops before the window opens. The fallback unpacks it to a
-temporary folder instead, needs no package and starts slower:
+Without FUSE the AppImage unpacks itself to a temporary folder instead, needs no package and
+starts slower:
 
 ```bash
-APPIMAGE_EXTRACT_AND_RUN=1 ./Sidetone-1.0.6.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./Sidetone-1.0.7.AppImage
 ```
 
-When FUSE is missing, the app shows a banner with the package names above as soon as it
-runs, and writes `[fuse] libfuse.so.2 or /dev/fuse is missing` to `sidetone.log`.
+### The FUSE banner
+
+The banner is only shown when the AppImage really did not mount. The runtime exports two
+variables, and the app reads them together with the kernel's mount table:
+
+| Variable | Meaning |
+| --- | --- |
+| `APPIMAGE` | the file the user started |
+| `APPDIR` | where its contents are: `/tmp/.mount_*` when mounted, a temporary folder when unpacked |
+
+If `APPDIR` is a mount point in `/proc/self/mounts`, the mount worked and there is no
+banner. If `APPIMAGE` is empty the app does not come from an AppImage (a source run, a test
+run), so FUSE does not matter and there is no banner either. Only an AppImage that runs
+unpacked shows one, with the package name that matches `/etc/os-release`, and the
+`APPIMAGE_EXTRACT_AND_RUN=1` line for the file that is running.
+
+The first version checked `/dev/fuse`, `libfuse.so.2` in `ldconfig -p` and `fusermount -V`
+instead. Those three answer "what does this machine have", not "did the mount work", so a
+machine that mounted fine could still get the banner when one probe failed, and a source
+run on a machine without FUSE got an AppImage banner. The log line now says which of the
+three cases it is: `[fuse] ... is mounted`, `... runs unpacked` or `not an AppImage run`.
+
+Measured in containers, one case per container, with the FUSE 2 package removed for the
+unpacked and source runs. `docs/linux-test-results/login/` holds the raw output.
+
+| Distro | Run | `/dev/fuse` | `libfuse.so.2` | Banner | Package in the banner |
+| --- | --- | --- | --- | --- | --- |
+| Ubuntu 24.04 | AppImage, FUSE mount | present | found | no | — |
+| Ubuntu 24.04 | AppImage, unpacked | absent | none | yes | `libfuse2t64` |
+| Ubuntu 24.04 | source (`npm run build`, then Electron) | absent | none | **no** | — |
+| Debian 12 | AppImage, unpacked | absent | none | yes | `libfuse2` |
+| Arch Linux | AppImage, FUSE mount | present | found | no | — |
+| Arch Linux | AppImage, unpacked | absent | none | yes | `fuse2` |
+| Arch Linux | source | absent | none | no | — |
+
+Every banner named the packages of its own distro only, and all of them kept the
+`APPIMAGE_EXTRACT_AND_RUN=1 ./Sidetone-1.0.7.AppImage` line. The app log agreed in each
+case: `[fuse] Sidetone-1.0.7.AppImage is mounted`, `... runs unpacked: FUSE did not mount
+it`, or `[fuse] not an AppImage run; FUSE is only needed by the AppImage`.
 
 The app writes to `~/.config/Sidetone` and creates the `Soundboard` sink on start, exactly
 like the source build. There is no `.deb`, no `.rpm` and no AppImage desktop integration:
 the file is meant to run from wherever you put it.
+
+## Start at login
+
+Electron's `app.setLoginItemSettings` does nothing on Linux
+([electron#15198](https://github.com/electron/electron/issues/15198)), so the switch wrote
+no entry at all. The app now writes the standard XDG autostart file itself:
+
+```
+~/.config/autostart/sidetone.desktop
+```
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Sidetone
+Exec=/home/tester/Apps/Sidetone-1.0.7.AppImage
+Terminal=false
+X-GNOME-Autostart-enabled=true
+```
+
+- `Exec` names the AppImage file that is running now, so the file can sit in any folder.
+  The entry is rewritten at every start while the switch is on, so a moved or renamed
+  AppImage is followed. A source run writes the Electron binary and the app folder instead.
+- Paths with a space are quoted the way the desktop entry spec asks.
+- The switch off removes the file. The switch on writes it again.
+- At start the app reads the file: a desktop can turn an entry off without deleting it
+  (`Hidden=true` or `X-GNOME-Autostart-enabled=false`), so the app removes such an entry
+  and sets its switch to off. When the file is missing the switch decides, and the app
+  writes the file again. The switch therefore shows what the next login will really do,
+  not what it was last time.
+- A run with `SIDETONE_USER_DATA` set (the container tests) leaves the real file alone.
+
+Every desktop reads this file: GNOME, KDE, XFCE, Cinnamon, MATE and LXQt. Nothing else is
+needed, and no desktop-specific settings dialog has to be used.
+
+Measured in containers, where the switch was flipped in the running window and the file
+was read from `~`:
+
+| Test | Ubuntu 24.04 | Arch Linux | Debian 12 |
+| --- | --- | --- | --- |
+| Switch on writes the file | yes | yes | yes |
+| `desktop-file-validate` accepts the file | ok | ok | ok |
+| `Exec=` names the AppImage that is running | `/out/Sidetone-1.0.7.AppImage` | same | same |
+| Running that `Exec` line opens the window | `0x200003 "Sidetone"` 1200x820 | same | not run |
+| Restart with the switch on | switch on, entry rewritten | switch on | not run |
+| Switch off removes the file | yes | yes | yes |
+| AppImage copied to `~/Apps/Sidetone.AppImage`, then started | `Exec` follows the new path | not run | not run |
+| Desktop set `Hidden=true` before the start | not run | switch off, file removed | not run |
+| Source run | `Exec=/work/node_modules/electron/dist/electron /work`, validates | not run | not run |
+
+A real login was not run: the test starts the `Exec` line the desktop would run, and that
+opened the window. The remaining gap is a real GNOME or KDE session, which reads the same
+file through the same freedesktop specification.
 
 ## Container test
 
@@ -362,10 +471,10 @@ container:
 
 | Distro | FUSE | Window | Tray | Sink created | `npm test` |
 | --- | --- | --- | --- | --- | --- |
-| Ubuntu 24.04 | yes (`libfuse2t64` + `fuse`) | `0x200003 "Sidetone"` | ready | `Soundboard` | 29 pass, 0 fail |
-| Ubuntu 24.04 | no (`/dev/fuse` absent) | `0x200003 "Sidetone"` + banner | ready | `Soundboard` | 29 pass, 0 fail |
-| Arch Linux | yes (`fuse2`) | `0x200003 "Sidetone"` | ready | `Soundboard` | 29 pass, 0 fail |
-| Arch Linux | no (`/dev/fuse` absent) | `0x200003 "Sidetone"` + banner | ready | `Soundboard` | 29 pass, 0 fail |
+| Ubuntu 24.04 | yes (`libfuse2t64` + `fuse`) | `0x200003 "Sidetone"` | ready | `Soundboard` | 38 pass, 0 fail |
+| Ubuntu 24.04 | no (`/dev/fuse` absent) | `0x200003 "Sidetone"` + banner | ready | `Soundboard` | 38 pass, 0 fail |
+| Arch Linux | yes (`fuse2`) | `0x200003 "Sidetone"` | ready | `Soundboard` | 38 pass, 0 fail |
+| Arch Linux | no (`/dev/fuse` absent) | `0x200003 "Sidetone"` + banner | ready | `Soundboard` | 38 pass, 0 fail |
 
 The runs without `/dev/fuse` used `APPIMAGE_EXTRACT_AND_RUN=1` and logged
 `[fuse] libfuse.so.2 or /dev/fuse is missing`; the banner with the package names appeared
@@ -376,7 +485,7 @@ docker build -t sbl-ubuntu -f tests/containers/Dockerfile.ubuntu tests/container
 docker run --rm -v "$PWD":/src:ro -v "$PWD/out":/out sbl-ubuntu \
   bash /src/tests/containers/build-appimage.sh
 docker run --rm -e DISTRO=ubuntu -v "$PWD":/src:ro -v "$PWD/out":/out sbl-ubuntu \
-  bash /src/tests/containers/test-appimage.sh /out/Sidetone-1.0.5.AppImage
+  bash /src/tests/containers/test-appimage.sh /out/Sidetone-1.0.7.AppImage
 ```
 
 The screenshots below are from those runs:

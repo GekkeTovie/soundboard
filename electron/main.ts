@@ -28,7 +28,18 @@ import {
   type PackManifest,
   type PackSound,
 } from './library-pack.js';
-import { espeakRate, isWindows, parseEspeakVoices, ytDlpTarget } from './linux.js';
+import {
+  appImageRun,
+  autostartEntry,
+  autostartEntryEnabled,
+  desktopExec,
+  espeakRate,
+  fuseStatus,
+  isWindows,
+  loginCommand,
+  parseEspeakVoices,
+  ytDlpTarget,
+} from './linux.js';
 import {
   mergeSpotifyMeta,
   parseSpotifyEmbedPage,
@@ -335,9 +346,80 @@ function showWindow(): void {
   win.focus();
 }
 
+/**
+ * Linux has no login item in Electron: `app.setLoginItemSettings` does nothing
+ * there (electron/electron#15198), which is why "Start at login" never worked.
+ * The standard replacement is an XDG autostart entry, one .desktop file in
+ * ~/.config/autostart that every desktop reads at login.
+ */
+function autostartFile(): string {
+  return path.join(app.getPath('appData'), 'autostart', 'sidetone.desktop');
+}
+
+/** The program the entry has to run here and now: the AppImage file, or Electron itself. */
+function loginEntryTarget(): { program: string; args: string[] } {
+  return loginCommand({
+    env: process.env,
+    execPath: process.execPath,
+    appPath: app.getAppPath(),
+    packaged: app.isPackaged,
+  });
+}
+
+/** Written on every start while the switch is on, so a moved AppImage is followed. */
+function writeAutostartEntry(): void {
+  const target = loginEntryTarget();
+  const file = autostartFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, autostartEntry(target));
+  log(`[login] autostart entry ${file} runs ${desktopExec(target.program, target.args)}`);
+}
+
+function removeAutostartEntry(): void {
+  fs.rmSync(autostartFile(), { force: true });
+}
+
+/**
+ * Read the entry that is really there and keep the setting in step with it: the
+ * desktop can have marked it `Hidden=true`, or the switch can have been on while
+ * the file was missing. The switch then shows what the next login will do.
+ */
+function reconcileLinuxLoginItem(): void {
+  if (isolatedProfile || isWindows) return;
+  let entry = '';
+  try {
+    entry = fs.readFileSync(autostartFile(), 'utf8');
+  } catch {
+    // No entry: the setting decides, and applyLoginItem writes the file below.
+    return;
+  }
+  if (autostartEntryEnabled(entry)) {
+    if (!library.settings.openAtLogin) {
+      library.settings.openAtLogin = true;
+      void persist(false);
+    }
+    return;
+  }
+  removeAutostartEntry();
+  log('[login] the desktop had the autostart entry turned off; removed it');
+  if (library.settings.openAtLogin) {
+    library.settings.openAtLogin = false;
+    void persist(false);
+  }
+}
+
 /** Keep the OS startup entry in step with the opt-in setting. */
 function applyLoginItem(): void {
   if (isolatedProfile) return;
+  if (!isWindows) {
+    try {
+      if (library.settings.openAtLogin) writeAutostartEntry();
+      else removeAutostartEntry();
+    } catch (err) {
+      log(`[login] could not update the autostart entry: ${(err as Error).message}`);
+    }
+    return;
+  }
   try {
     app.setLoginItemSettings({
       openAtLogin: library.settings.openAtLogin,
@@ -345,8 +427,7 @@ function applyLoginItem(): void {
       args: app.isPackaged ? [] : [app.getAppPath()],
       // Pin the registry value name instead of relying on the AUMID default,
       // so the uninstaller knows exactly which Run value to delete.
-      // Linux writes a .desktop file in ~/.config/autostart and takes no name.
-      ...(isWindows ? { name: APP_ID } : {}),
+      name: APP_ID,
     });
   } catch (err) {
     log(`[login] could not update the startup entry: ${(err as Error).message}`);
@@ -423,37 +504,33 @@ async function ensureLinuxSink(): Promise<void> {
 }
 
 /**
- * An AppImage mounts itself with FUSE. When the libraries are missing the runtime stops
- * before the app starts, so the window can say which package to install as soon as the
- * app does run (through the extract-and-run fallback).
+ * The banner is only honest when the AppImage really failed to mount. The runtime
+ * exports APPIMAGE and APPDIR, and the kernel's mount table says whether APPDIR
+ * is a FUSE mount. Probing /dev/fuse, libfuse.so.2 or fusermount instead answers
+ * "what does this system have", not "did the mount work", so a source run, a
+ * mounted AppImage or a desktop without fusermount could show a false banner.
  */
-let fuseReport: { present: boolean; hint: string } | null = null;
+let fuseReport: { present: boolean; hint: string } | undefined;
 
-async function linuxFuseReport(): Promise<{ present: boolean; hint: string }> {
+function readFirstFile(files: string[]): string {
+  for (const file of files) {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      /* try the next one */
+    }
+  }
+  return '';
+}
+
+function linuxFuseReport(): { present: boolean; hint: string } {
   if (isWindows) return { present: true, hint: '' };
   if (fuseReport) return fuseReport;
-  const device = await fsp.access('/dev/fuse').then(() => true).catch(() => false);
-  const library = await new Promise<boolean>((resolve) => {
-    const child = execFile('ldconfig', ['-p'], { timeout: 10000 }, (error, stdout) => {
-      resolve(!error && /libfuse\.so\.2/.test(String(stdout)));
-    });
-    trackChild(child);
-  });
-  // The AppImage runtime also needs the setuid helper, which ships in the `fuse` package.
-  const helper = await new Promise<boolean>((resolve) => {
-    const child = execFile('fusermount', ['-V'], { timeout: 10000 }, (error) => resolve(!error));
-    trackChild(child);
-  });
-  const present = device && library && helper;
-  fuseReport = {
-    present,
-    hint: present
-      ? ''
-      : 'FUSE is missing, so the AppImage cannot mount itself. Install it: Ubuntu 24.04 → ' +
-        'sudo apt install libfuse2t64 fuse, Debian 12 → sudo apt install fuse, Arch → sudo pacman -S fuse2. ' +
-        `Until then start it with APPIMAGE_EXTRACT_AND_RUN=1 ./Sidetone-${app.getVersion()}.AppImage.`,
-  };
-  if (!present) log('[fuse] libfuse.so.2 or /dev/fuse is missing');
+  const run = appImageRun(process.env, readFirstFile(['/proc/self/mounts', '/proc/mounts']));
+  fuseReport = fuseStatus(run, readFirstFile(['/etc/os-release', '/usr/lib/os-release']));
+  if (!run.appImage) log('[fuse] not an AppImage run; FUSE is only needed by the AppImage');
+  else if (run.mounted) log(`[fuse] ${path.basename(run.appImage)} is mounted`);
+  else log(`[fuse] ${path.basename(run.appImage)} runs unpacked: FUSE did not mount it`);
   return fuseReport;
 }
 
@@ -2968,6 +3045,7 @@ if (!app.requestSingleInstanceLock()) {
 
     ensureDirs();
     loadLibrary();
+    reconcileLinuxLoginItem();
     applyLoginItem();
     lastHotkeyFailures = reconcileHotkeys();
     await scanSoundsFolder();

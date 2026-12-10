@@ -1,0 +1,4 @@
+{"step":"state","version":"v1.0.7","fuse":{"present":true,"hint":""},"banner":{"hidden":true,"text":""},"switchOn":false,"saved":false}
+{"step":"state","version":"v1.0.7","fuse":{"present":true,"hint":""},"banner":{"hidden":true,"text":""},"switchOn":true,"saved":true,"click":"turned on"}
+{"step":"state","version":"v1.0.7","fuse":{"present":true,"hint":""},"banner":{"hidden":true,"text":""},"switchOn":true,"saved":true}
+{"step":"state","version":"v1.0.7","fuse":{"present":true,"hint":""},"banner":{"hidden":true,"text":""},"switchOn":false,"saved":false,"click":"turned off"}
