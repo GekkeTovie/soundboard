@@ -66,6 +66,8 @@ function setup({ interfaces = [CONTROL], busy = false } = {}) {
     onAction: (action) => actions.push(action),
     hid: deck.api,
     vendorRunning: () => busy,
+    // A stand-in for Electron's picture decoding: any picture becomes 1024 bytes.
+    encodePicture: () => Buffer.alloc(1024, 5),
   });
   const done = () => {
     controller.shutdown();

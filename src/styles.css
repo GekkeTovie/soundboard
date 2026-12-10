@@ -3130,10 +3130,46 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .deckMapKeys,
-.deckMapEncoders {
+.deckMapEncoders,
+.deckMapStrip,
+.deckMapPedals {
   display: grid;
-  grid-template-columns: repeat(3, var(--deckKey));
+  grid-template-columns: repeat(var(--deckCols, 3), var(--deckKey));
+  gap: 8px;
+  justify-content: start;
+}
+
+.deckMapStrip .deckTile,
+.deckMapPedals .deckTile,
+.deckMapEncoders .deckTile {
+  min-height: 26px;
+}
+
+.deckModelRow {
+  display: flex;
+  align-items: center;
   gap: 10px;
+  margin-top: 10px;
+}
+
+.deckModelLabel {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.deckModelPick {
+  flex: 1;
+  min-width: 0;
+}
+
+.deckModelNote {
+  margin: 6px 0 0;
+}
+
+.deckModelNote.bad {
+  color: #f0b429;
 }
 
 .deckTile {
@@ -3162,7 +3198,9 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .deckTile-side,
-.deckTile-encoder {
+.deckTile-encoder,
+.deckTile-strip,
+.deckTile-pedal {
   justify-content: center;
   flex-direction: row;
   gap: 5px;
@@ -3173,9 +3211,15 @@ input[type="range"]::-webkit-slider-thumb {
   width: calc(var(--deckKey) * 0.8);
 }
 
-.deckTile-encoder {
+.deckTile-encoder,
+.deckTile-strip {
   width: var(--deckKey);
   border-radius: 999px;
+}
+
+.deckTile-pedal {
+  width: var(--deckKey);
+  border-radius: 8px 8px 12px 12px;
 }
 
 .deckTileImg {
@@ -3204,7 +3248,9 @@ input[type="range"]::-webkit-slider-thumb {
 }
 
 .deckTile-side .deckTileName,
-.deckTile-encoder .deckTileName {
+.deckTile-encoder .deckTileName,
+.deckTile-strip .deckTileName,
+.deckTile-pedal .deckTileName {
   padding: 0;
   font-size: 8.5px;
 }

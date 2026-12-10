@@ -56,6 +56,8 @@ import {
   type ProfileSound,
 } from './profile-pack.js';
 import { moveDataFolder, renameLogFiles, type MoveResult } from './data-move.js';
+import { bmpFromBgra } from './deck-image.js';
+import { allModelInfo, defaultModel, modelInfo, type DeckModel } from './deck-models.js';
 import { createDeck, type DeckController, type DeckSnapshot } from './deck.js';
 
 // Keep in sync with build.appId in package.json. Windows uses it for the
@@ -1918,23 +1920,41 @@ function diagnosticsReport(devices: unknown): string {
   ].join('\n');
 }
 
+/** What the model takes on the wire: a JPEG as it is, or a BMP made from its pixels. */
+function encodePicture(model: DeckModel, dataUrl: string): Buffer | null {
+  const comma = dataUrl.indexOf(',');
+  if (!dataUrl.startsWith('data:image/') || comma < 0) return null;
+  if (model.format !== 'bmp') return Buffer.from(dataUrl.slice(comma + 1), 'base64');
+  const image = nativeImage.createFromDataURL(dataUrl);
+  if (image.isEmpty()) return null;
+  const size = image.getSize();
+  return bmpFromBgra(image.toBitmap(), size.width, size.height);
+}
+
 function registerIpc(): void {
   ipcMain.handle('library:get', () => library);
 
   // The deck lives in this process: the window only asks for its state and hands
   // over the images it draws. Every handler stays harmless while it is off.
+  const fallbackModel = defaultModel();
   const deckSnapshot = (): DeckSnapshot =>
     deck?.snapshot() ?? {
       enabled: false,
       status: 'off',
       message: 'The deck is off.',
       device: null,
-      slots: ['', '', '', '', '', ''],
-      side: ['', '', ''],
-      encoders: ['', '', ''],
+      model: modelInfo(fallbackModel),
+      models: allModelInfo(),
+      chosen: true,
+      slots: Array.from({ length: fallbackModel.keys }, () => ''),
+      side: Array.from({ length: fallbackModel.side }, () => ''),
+      encoders: Array.from({ length: fallbackModel.encoders }, () => ''),
+      strip: Array.from({ length: fallbackModel.strip }, () => ''),
+      pedals: Array.from({ length: fallbackModel.pedals }, () => ''),
       selected: 0,
       repeatMs: 150,
     };
+
   ipcMain.handle('deck:get', () => deckSnapshot());
   ipcMain.handle('deck:setEnabled', (_event, enabled: unknown) => {
     if (!deck) return deckSnapshot();
@@ -1943,13 +1963,25 @@ function registerIpc(): void {
   ipcMain.handle('deck:setControl', (_event, payload: unknown) => {
     if (!deck) return deckSnapshot();
     const value = (payload ?? {}) as { kind?: unknown; index?: unknown; soundId?: unknown };
-    if (value.kind !== 'key' && value.kind !== 'side' && value.kind !== 'encoder') return deckSnapshot();
+    if (
+      value.kind !== 'key' &&
+      value.kind !== 'side' &&
+      value.kind !== 'encoder' &&
+      value.kind !== 'strip' &&
+      value.kind !== 'pedal'
+    ) {
+      return deckSnapshot();
+    }
     const soundId = typeof value.soundId === 'string' ? value.soundId : '';
     return deck.setControl(value.kind, Number(value.index), soundId);
   });
   ipcMain.handle('deck:select', (_event, slot: unknown) => {
     if (!deck) return deckSnapshot();
     return deck.selectSlot(Number(slot));
+  });
+  ipcMain.handle('deck:setModel', (_event, id: unknown) => {
+    if (!deck || typeof id !== 'string') return deckSnapshot();
+    return deck.setModel(id);
   });
   if (process.env.SIDETONE_DECK_INJECT === '1') {
     // A live check on real hardware cannot always press the deck. This feeds a
@@ -2892,6 +2924,7 @@ if (!app.requestSingleInstanceLock()) {
       log,
       onState: (snapshot) => win?.webContents.send('deck:state', snapshot),
       onAction: (action) => win?.webContents.send('deck:action', action),
+      encodePicture,
     });
     createWindow();
     createTray();
