@@ -24,6 +24,8 @@ package() {
 
   install -d "$pkgdir/usr/bin"
   ln -s /opt/sidetone/sidetone "$pkgdir/usr/bin/sidetone"
+  # Chromium's sandbox helper needs root, or a start from the menu stops at once.
+  chmod 4755 "$pkgdir/opt/sidetone/chrome-sandbox"
 
   install -Dm644 "$srcdir/sidetone.png" \
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/sidetone.png"
