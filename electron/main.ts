@@ -28,6 +28,20 @@ import {
   type PackManifest,
   type PackSound,
 } from './library-pack.js';
+import { espeakRate, isWindows, parseEspeakVoices, setLinuxAutostart, ytDlpTarget } from './linux.js';
+import {
+  mergeSpotifyMeta,
+  parseSpotifyEmbedPage,
+  parseSpotifyLink,
+  parseSpotifyOembed,
+  parseYtDlpSearch,
+  sanitizeSpotifyTrack,
+  spotifyFailure,
+  spotifySearchQuery,
+  type SpotifyLink,
+  type SpotifyMatch,
+  type SpotifyTrack,
+} from './spotify.js';
 import { createUpdater, type UpdateState } from './updater.js';
 import {
   createProfile,
@@ -42,6 +56,8 @@ import {
   type ProfileManifest,
   type ProfileSound,
 } from './profile-pack.js';
+import { moveDataFolder, renameLogFiles, type MoveResult } from './data-move.js';
+import { createDeck, type DeckController, type DeckSnapshot } from './deck.js';
 
 // Keep in sync with build.appId in package.json. Windows uses it for the
 // taskbar identity, the shortcut and the "Start with Windows" registry value.
@@ -50,12 +66,29 @@ const APP_ID = 'com.dolfijn.soundboard';
 // A smoke test or portable run can point the app at a throwaway data folder.
 // The startup entry is left untouched in that mode so a test can never change
 // the real "Start with Windows" setting.
-const profileOverride = process.env.SOUNDBOARD_USER_DATA?.trim();
+const profileOverride = (process.env.SIDETONE_USER_DATA ?? process.env.SOUNDBOARD_USER_DATA)?.trim();
 const isolatedProfile = Boolean(profileOverride);
 if (profileOverride) {
   const dir = path.resolve(profileOverride);
   fs.mkdirSync(dir, { recursive: true });
   app.setPath('userData', dir);
+}
+
+// The app is Sidetone from 1.0.4. From 1.0.5 the data folder uses the new name
+// too: move the old folder once, so the library, log and backups follow.
+let dataMove: MoveResult = 'none';
+if (!profileOverride) {
+  const appData = app.getPath('appData');
+  const oldDir = path.join(appData, 'Soundboard');
+  const newDir = path.join(appData, 'Sidetone');
+  dataMove = moveDataFolder(oldDir, newDir);
+  if (dataMove === 'failed') {
+    // Keep the old folder in use, so no sound is lost.
+    app.setPath('userData', oldDir);
+  } else {
+    if (dataMove !== 'none') renameLogFiles(newDir);
+    app.setPath('userData', newDir);
+  }
 }
 
 type Sound = {
@@ -85,6 +118,12 @@ type Sound = {
   fadeOut: number;
   lufs?: number;
   peak?: number;
+  /** Singer or band, filled in for tracks that came from Spotify. */
+  artist?: string;
+  /** Album name, filled in for tracks that came from a Spotify album. */
+  album?: string;
+  /** Cover art file in the covers folder. */
+  cover?: string;
 };
 
 type Settings = {
@@ -135,9 +174,10 @@ const MIME: Record<string, string> = {
 
 const rendererRoot = () => path.join(app.getAppPath(), 'dist', 'renderer');
 const soundsDir = () => path.join(app.getPath('userData'), 'sounds');
+const coversDir = () => path.join(app.getPath('userData'), 'covers');
 const libraryPath = () => path.join(app.getPath('userData'), 'library.json');
 const backupPath = () => `${libraryPath()}.bak`;
-const logPath = () => path.join(app.getPath('userData'), 'soundboard.log');
+const logPath = () => path.join(app.getPath('userData'), 'sidetone.log');
 const LOG_TAIL_BYTES = 24 * 1024;
 const LOG_TAIL_LINES = 120;
 
@@ -263,6 +303,11 @@ function normalizeSound(raw: Partial<Sound>): Sound {
     fadeOut: Math.max(0, Math.min(5000, num(raw.fadeOut, 0))),
     ...(typeof raw.lufs === 'number' && Number.isFinite(raw.lufs) ? { lufs: raw.lufs } : {}),
     ...(typeof raw.peak === 'number' && Number.isFinite(raw.peak) ? { peak: Math.max(0, raw.peak) } : {}),
+    ...(typeof raw.artist === 'string' && raw.artist.trim() ? { artist: raw.artist.trim().slice(0, 120) } : {}),
+    ...(typeof raw.album === 'string' && raw.album.trim() ? { album: raw.album.trim().slice(0, 120) } : {}),
+    ...(typeof raw.cover === 'string' && /^[a-z0-9][a-z0-9._-]*\.(?:jpg|jpeg|png|webp)$/i.test(raw.cover)
+      ? { cover: raw.cover }
+      : {}),
   };
 }
 
@@ -277,6 +322,7 @@ function normalizeLibrary(raw: unknown): Library {
 }
 
 let library: Library = { version: 1, sounds: [], scenes: [], settings: defaultSettings() };
+let deck: DeckController | null = null;
 let win: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
@@ -293,7 +339,17 @@ function showWindow(): void {
 
 /** Keep the OS startup entry in step with the opt-in setting. */
 function applyLoginItem(): void {
-  if (isolatedProfile || process.platform !== 'win32') return;
+  if (isolatedProfile) return;
+  if (!isWindows) {
+    // Electron has no Linux login item, so the app writes the XDG autostart entry.
+    // The AppImage runs from a temporary mount, so point at the AppImage file.
+    const exec = process.env.APPIMAGE || process.execPath;
+    const args = process.env.APPIMAGE || app.isPackaged ? [] : [app.getAppPath()];
+    void setLinuxAutostart(library.settings.openAtLogin, exec, args).catch((err) => {
+      log(`[login] could not update the startup entry: ${(err as Error).message}`);
+    });
+    return;
+  }
   try {
     app.setLoginItemSettings({
       openAtLogin: library.settings.openAtLogin,
@@ -311,8 +367,8 @@ function applyLoginItem(): void {
 function updateTrayMenu(): void {
   if (!tray) return;
   const show = library.settings.showHotkey
-    ? `Show Soundboard (${library.settings.showHotkey})`
-    : 'Show Soundboard';
+    ? `Show Sidetone (${library.settings.showHotkey})`
+    : 'Show Sidetone';
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: show, click: () => showWindow() },
@@ -320,7 +376,7 @@ function updateTrayMenu(): void {
       { label: 'Start/stop recording', click: () => win?.webContents.send('record:toggle') },
       { type: 'separator' },
       {
-        label: 'Start with Windows',
+        label: isWindows ? 'Start with Windows' : 'Start at login',
         type: 'checkbox',
         checked: library.settings.openAtLogin,
         click: (item) => {
@@ -333,7 +389,7 @@ function updateTrayMenu(): void {
       },
       { type: 'separator' },
       {
-        label: 'Quit Soundboard',
+        label: 'Quit Sidetone',
         click: () => {
           quitting = true;
           app.quit();
@@ -341,7 +397,78 @@ function updateTrayMenu(): void {
       },
     ]),
   );
-  tray.setToolTip('Soundboard');
+  tray.setToolTip('Sidetone');
+}
+
+/**
+ * On Linux the virtual cable is a PulseAudio/PipeWire sink. Create the same
+ * `Soundboard` sink that VB-Cable provides on Windows, so "Use cable" works on
+ * a fresh machine. Best effort: without pactl the app still runs.
+ */
+async function ensureLinuxSink(): Promise<void> {
+  if (isWindows) return;
+  const run = (args: string[]): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const child = execFile('pactl', args, { timeout: 10000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(String(stderr).trim() || error.message));
+        else resolve(String(stdout ?? ''));
+      });
+      trackChild(child);
+    });
+  try {
+    const sinks = await run(['list', 'short', 'sinks']);
+    if (/^\d+\tSoundboard\t/m.test(sinks)) {
+      log('[audio] virtual sink Soundboard is present');
+      return;
+    }
+    await run([
+      'load-module',
+      'module-null-sink',
+      'sink_name=Soundboard',
+      'sink_properties=device.description=Soundboard',
+    ]);
+    log('[audio] created the virtual sink Soundboard');
+  } catch (err) {
+    log(`[audio] could not create the virtual sink Soundboard: ${(err as Error).message}`);
+  }
+}
+
+/**
+ * An AppImage mounts itself with FUSE. When the libraries are missing the runtime stops
+ * before the app starts, so the window can say which package to install as soon as the
+ * app does run (through the extract-and-run fallback).
+ */
+let fuseReport: { present: boolean; hint: string } | null = null;
+
+async function linuxFuseReport(): Promise<{ present: boolean; hint: string }> {
+  if (isWindows) return { present: true, hint: '' };
+  // Only an AppImage mounts a file system. A package or a source run never needs
+  // FUSE, so the banner would be wrong advice there.
+  if (!process.env.APPIMAGE) return { present: true, hint: '' };
+  if (fuseReport) return fuseReport;
+  const device = await fsp.access('/dev/fuse').then(() => true).catch(() => false);
+  const library = await new Promise<boolean>((resolve) => {
+    const child = execFile('ldconfig', ['-p'], { timeout: 10000 }, (error, stdout) => {
+      resolve(!error && /libfuse\.so\.2/.test(String(stdout)));
+    });
+    trackChild(child);
+  });
+  // The AppImage runtime also needs the setuid helper, which ships in the `fuse` package.
+  const helper = await new Promise<boolean>((resolve) => {
+    const child = execFile('fusermount', ['-V'], { timeout: 10000 }, (error) => resolve(!error));
+    trackChild(child);
+  });
+  const present = device && library && helper;
+  fuseReport = {
+    present,
+    hint: present
+      ? ''
+      : 'FUSE is missing, so the AppImage cannot mount itself. Install it: Ubuntu 24.04 → ' +
+        'sudo apt install libfuse2t64 fuse, Debian 12 → sudo apt install fuse, Arch → sudo pacman -S fuse2. ' +
+        `Until then start it with APPIMAGE_EXTRACT_AND_RUN=1 ./Sidetone-${app.getVersion()}.AppImage.`,
+  };
+  if (!present) log('[fuse] libfuse.so.2 or /dev/fuse is missing');
+  return fuseReport;
 }
 
 function createTray(): void {
@@ -375,12 +502,21 @@ function trackChild<T extends ChildProcess>(child: T): T {
 
 function killTree(child: ChildProcess): void {
   const pid = child.pid;
-  if (pid && process.platform === 'win32') {
+  if (pid && isWindows) {
     try {
       spawn('taskkill', ['/pid', String(pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
       return;
     } catch {
       /* fall through to kill() */
+    }
+  }
+  if (pid && !isWindows) {
+    // yt-dlp runs in its own process group, so ffmpeg dies with it.
+    try {
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch {
+      /* the group is already gone */
     }
   }
   try {
@@ -397,6 +533,7 @@ function killChildren(): void {
 
 function ensureDirs(): void {
   fs.mkdirSync(soundsDir(), { recursive: true });
+  fs.mkdirSync(coversDir(), { recursive: true });
 }
 
 function loadLibrary(): void {
@@ -443,7 +580,7 @@ function reconcileHotkeys(): string[] {
       library.settings.showHotkey,
       'show',
       () => showWindow(),
-      `Show Soundboard (${library.settings.showHotkey})`,
+      `Show Sidetone (${library.settings.showHotkey})`,
     );
   }
   if (library.settings.recordHotkey) {
@@ -648,7 +785,7 @@ function createWindow(): void {
     show: false,
     backgroundColor: '#0d0f14',
     autoHideMenuBar: true,
-    title: 'Soundboard',
+    title: 'Sidetone',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -720,7 +857,7 @@ function watchSoundsFolder(): void {
 
 // -------------------------------------------------------------- text to speech
 
-type TtsVoice = { id: string; name: string; culture: string; gender: string; engine: 'sapi' | 'winrt' };
+type TtsVoice = { id: string; name: string; culture: string; gender: string; engine: 'sapi' | 'winrt' | 'espeak' };
 
 const TTS_VOICES_PS1 = [
   'param([string]$OutPath)',
@@ -816,6 +953,48 @@ const TTS_WINRT_VOICES_PS1 = [
 
 
 
+const ESPEAK_HINT =
+  'Install espeak-ng first: sudo apt install espeak-ng (Debian/Ubuntu) or sudo pacman -S espeak-ng (Arch).';
+
+/** Every espeak-ng call: the voices list and each spoken line. */
+function runEspeak(args: string[], timeout: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile('espeak-ng', args, { timeout, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (!error) {
+        resolve(String(stdout ?? ''));
+        return;
+      }
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+      reject(new Error(missing ? ESPEAK_HINT : String(stderr).trim() || error.message));
+    });
+    trackChild(child);
+  });
+}
+
+async function listEspeakVoices(): Promise<TtsVoice[]> {
+  return parseEspeakVoices(await runEspeak(['--voices'], 15000)).map((voice) => ({
+    ...voice,
+    engine: 'espeak' as const,
+  }));
+}
+
+/** espeak-ng writes a WAV, so one line serves both the preview and a saved pad. */
+async function synthesizeEspeak(text: string, voice: string, rate: number): Promise<Buffer> {
+  await fsp.mkdir(ttsDir(), { recursive: true });
+  const id = randomUUID();
+  const textFile = path.join(ttsDir(), `line-${id}.txt`);
+  const outFile = path.join(ttsDir(), `voice-${id}.wav`);
+  await fsp.writeFile(textFile, text, 'utf8');
+  try {
+    // The text travels in a file, so a leading dash can never become a flag.
+    await runEspeak(['-v', voice || 'en', '-s', String(espeakRate(rate)), '-w', outFile, '-f', textFile], 60000);
+    return await fsp.readFile(outFile);
+  } finally {
+    await fsp.unlink(textFile).catch(() => undefined);
+    await fsp.unlink(outFile).catch(() => undefined);
+  }
+}
+
 let ttsVoiceCache: TtsVoice[] | null = null;
 let ttsHost: ChildProcess | null = null;
 let ttsHostStarting: Promise<ChildProcess> | null = null;
@@ -899,7 +1078,7 @@ function handleTtsHostLine(line: string): void {
 }
 
 async function startTtsHost(): Promise<ChildProcess> {
-  if (process.platform !== 'win32') throw new Error('Text to speech uses the voices installed in Windows.');
+  if (!isWindows) throw new Error('The Windows speech host is not used on Linux.');
   ttsHostScriptPath = ttsHostScriptPath ?? (await writeTtsScript('tts-host.ps1', TTS_HOST_PS1));
   const child = spawn(
     'powershell.exe',
@@ -999,7 +1178,10 @@ async function readTtsVoices(
 async function listTtsVoices(force = false): Promise<TtsVoice[]> {
   if (force) ttsVoiceCache = null;
   if (ttsVoiceCache) return ttsVoiceCache;
-  if (process.platform !== 'win32') throw new Error('Text to speech uses the voices installed in Windows.');
+  if (!isWindows) {
+    ttsVoiceCache = await listEspeakVoices();
+    return ttsVoiceCache;
+  }
 
   // SAPI5 (System.Speech) sees the old desktop voices; the modern Windows speech pack voices
   // (including the Dutch one) are only exposed through the WinRT synthesizer.
@@ -1026,10 +1208,10 @@ async function listTtsVoices(force = false): Promise<TtsVoice[]> {
 async function synthesizeTtsNow(
   text: string,
   voice: string,
-  engine: 'sapi' | 'winrt',
+  engine: TtsVoice['engine'],
   rate: number,
 ): Promise<Uint8Array> {
-  if (process.platform !== 'win32') throw new Error('Text to speech uses the voices installed in Windows.');
+  if (!isWindows) return new Uint8Array(await synthesizeEspeak(text, voice, rate));
   const id = randomUUID();
   const outPath = path.join(ttsDir(), `voice-${id}.wav`);
   const winrt = engine === 'winrt';
@@ -1053,7 +1235,7 @@ async function synthesizeTtsNow(
 function synthesizeTts(
   text: string,
   voice: string,
-  engine: 'sapi' | 'winrt',
+  engine: TtsVoice['engine'],
   rate: number,
 ): Promise<Uint8Array> {
   // The host handles one line at a time, so overlapping calls queue instead of mixing output.
@@ -1078,7 +1260,6 @@ type LinkInfo = {
   live: boolean;
 };
 
-const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe';
 const FFMPEG_URL = 'https://github.com/eugeneware/ffmpeg-static/releases/download/b6.0/ffmpeg-win32-x64.gz';
 
 const YTDLP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -1170,13 +1351,15 @@ async function fetchBytes(url: string, label: string): Promise<Buffer> {
 }
 
 async function installYtDlp(exe: string): Promise<void> {
-  const bytes = await fetchBytes(YTDLP_URL, 'the YouTube downloader (yt-dlp)');
+  const bytes = await fetchBytes(ytDlpTarget().url, 'the YouTube downloader (yt-dlp)');
   await fsp.mkdir(binDir(), { recursive: true });
   await fsp.writeFile(exe, bytes);
+  // Linux will not run a download without the execute bit.
+  if (!isWindows) await fsp.chmod(exe, 0o755);
 }
 
 async function updateYtDlp(): Promise<string> {
-  const exe = path.join(binDir(), 'yt-dlp.exe');
+  const exe = path.join(binDir(), ytDlpTarget().file);
   if (!fileExists(exe)) {
     await installYtDlp(exe);
     return 'Downloaded the latest yt-dlp.';
@@ -1193,7 +1376,7 @@ async function updateYtDlp(): Promise<string> {
 }
 
 async function ensureYtDlp(): Promise<string> {
-  const exe = path.join(binDir(), 'yt-dlp.exe');
+  const exe = path.join(binDir(), ytDlpTarget().file);
   if (!fileExists(exe)) {
     await installYtDlp(exe);
     lastYtDlpCheck = Date.now();
@@ -1215,6 +1398,22 @@ async function ensureYtDlp(): Promise<string> {
 }
 
 async function ensureFfmpeg(): Promise<string> {
+  if (!isWindows) {
+    // Distro packages put ffmpeg in PATH; yt-dlp finds it there by itself.
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile('ffmpeg', ['-version'], { timeout: 15000 }, (error) =>
+          error ? reject(error) : resolve(),
+        );
+        trackChild(child);
+      });
+      return '';
+    } catch {
+      throw new Error(
+        'ffmpeg is not installed. Install it: sudo apt install ffmpeg (Debian/Ubuntu) or sudo pacman -S ffmpeg (Arch).',
+      );
+    }
+  }
   const exe = path.join(binDir(), 'ffmpeg.exe');
   if (fileExists(exe)) return exe;
   const gz = await fetchBytes(FFMPEG_URL, 'the audio converter (ffmpeg)');
@@ -1274,10 +1473,10 @@ async function inspectLink(url: string): Promise<LinkInfo> {
   };
 }
 
-async function downloadFromLink(url: string, format: LinkFormat): Promise<Sound> {
+async function downloadFromLink(url: string, format: LinkFormat, meta?: LinkMeta): Promise<Sound> {
   const exe = await ensureYtDlp();
   try {
-    return await downloadWithYtDlp(exe, url, format);
+    return await downloadWithYtDlp(exe, url, format, meta);
   } catch (err) {
     const message = (err as Error).message;
     if (/max-filesize|larger than .*mb/i.test(message)) {
@@ -1297,7 +1496,7 @@ async function downloadFromLink(url: string, format: LinkFormat): Promise<Sound>
       log(`[yt-dlp] retry update failed: ${(updateErr as Error).message}`);
     }
     lastYtDlpCheck = Date.now();
-    return downloadWithYtDlp(path.join(binDir(), 'yt-dlp.exe'), url, format);
+    return downloadWithYtDlp(path.join(binDir(), ytDlpTarget().file), url, format, meta);
   }
 }
 
@@ -1330,9 +1529,14 @@ async function rejectOversizedDirectSource(url: string): Promise<void> {
   }
 }
 
-async function downloadWithYtDlp(ytDlp: string, url: string, format: LinkFormat): Promise<Sound> {
+async function downloadWithYtDlp(
+  ytDlp: string,
+  url: string,
+  format: LinkFormat,
+  meta?: LinkMeta,
+): Promise<Sound> {
   await rejectOversizedDirectSource(url);
-  const ffmpegDir = format === 'm4a' ? '' : path.dirname(await ensureFfmpeg());
+  const ffmpegDir = format === 'm4a' ? '' : await ensureFfmpeg();
   const workDir = path.join(app.getPath('temp'), 'soundboard-link', randomUUID());
   await fsp.mkdir(workDir, { recursive: true });
   try {
@@ -1346,14 +1550,15 @@ async function downloadWithYtDlp(ytDlp: string, url: string, format: LinkFormat)
       '--progress-template',
       LINK_PROGRESS_TEMPLATE,
       '--no-warnings',
-      '--windows-filenames',
+      ...(isWindows ? ['--windows-filenames'] : []),
       '-o',
       path.join(workDir, '%(title).90s.%(ext)s'),
     ];
     if (format === 'm4a') {
       args.push('-f', 'bestaudio[ext=m4a]/bestaudio');
     } else {
-      args.push('-x', '--audio-format', format, '--audio-quality', '0', '--ffmpeg-location', ffmpegDir);
+      args.push('-x', '--audio-format', format, '--audio-quality', '0');
+      if (ffmpegDir) args.push('--ffmpeg-location', ffmpegDir);
     }
     args.push(url);
 
@@ -1361,7 +1566,9 @@ async function downloadWithYtDlp(ytDlp: string, url: string, format: LinkFormat)
     linkCancelled = false;
     linkWorkerPid = null;
     await new Promise<void>((resolve, reject) => {
-      const child = trackChild(spawn(ytDlp, args, { windowsHide: true }));
+      // Detached on Linux gives the download its own process group, so a cancel
+      // also stops the ffmpeg that yt-dlp starts.
+      const child = trackChild(spawn(ytDlp, args, { windowsHide: true, detached: !isWindows }));
       linkChild = child;
       let lookupActive = true;
       const workerLookup = lookupYtDlpWorker(child.pid ?? 0, (pid) => {
@@ -1448,6 +1655,24 @@ async function downloadWithYtDlp(ytDlp: string, url: string, format: LinkFormat)
     if (stored.duplicate) throw new Error(`That audio is already in the library as “${stored.duplicate.name}”.`);
     if (!stored.sound) throw new Error('The downloaded file is not a supported audio format.');
     const sound = stored.sound;
+    if (meta) {
+      if (meta.title) sound.name = meta.title.slice(0, 80);
+      if (meta.artist) sound.artist = meta.artist.slice(0, 120);
+      if (meta.album) sound.album = meta.album.slice(0, 120);
+      if (/^cover-[a-f0-9]{12}\.(?:jpg|png|webp)$/.test(meta.cover)) sound.cover = meta.cover;
+      // Store the file under the track name, not the title of the video it came from.
+      const ext = path.extname(sound.file);
+      const clean = `${slug(meta.title)}-${sound.id.slice(0, 8)}${ext}`;
+      if (clean !== sound.file) {
+        try {
+          await fsp.rename(path.join(soundsDir(), sound.file), path.join(soundsDir(), clean));
+          soundHashes.delete(sound.file);
+          sound.file = clean;
+        } catch (err) {
+          log(`[spotify] kept the download name: ${(err as Error).message}`);
+        }
+      }
+    }
     library.sounds.push(sound);
     await persist(false);
     notifyLink('Added to the library.');
@@ -1455,6 +1680,115 @@ async function downloadWithYtDlp(ytDlp: string, url: string, format: LinkFormat)
   } finally {
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
   }
+}
+
+// ------------------------------------------------------------ spotify importer
+
+/** Extra details a Spotify track adds on top of the downloaded audio. */
+type LinkMeta = { title: string; artist: string; album: string; cover: string };
+
+type SpotifyPreview = {
+  kind: string;
+  name: string;
+  owner: string;
+  /** The cover as a data URL, so the window can show it without a remote image. */
+  cover: string;
+  /** The stored cover file, reused for every imported track. */
+  coverFile: string;
+  tracks: SpotifyTrack[];
+  ignored: number;
+};
+
+const SPOTIFY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Sidetone/1.0';
+const SPOTIFY_PAGE_MAX_BYTES = 4 * 1024 * 1024;
+const COVER_MAX_BYTES = 4 * 1024 * 1024;
+
+async function spotifyRequest(url: string, accept: string): Promise<{ bytes: Buffer; type: string }> {
+  const response = await fetch(url, {
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20000),
+    headers: { 'user-agent': SPOTIFY_UA, accept },
+  });
+  if (!response.ok) throw new Error(`Spotify did not answer that link (HTTP ${response.status}).`);
+  const type = (response.headers.get('content-type') ?? '').toLowerCase();
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > SPOTIFY_PAGE_MAX_BYTES) throw new Error('The Spotify answer is too large to read.');
+  return { bytes, type };
+}
+
+async function fetchSpotifyJson(url: string): Promise<unknown> {
+  const { bytes } = await spotifyRequest(url, 'application/json');
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    throw new Error('Spotify sent an unreadable answer for that link.');
+  }
+}
+
+/**
+ * Fetch cover art once: keep a file for the library and a data URL for the panel.
+ * The file name comes from the URL, so every track of one album shares a cover.
+ */
+async function fetchCover(url: string): Promise<{ dataUrl: string; file: string }> {
+  if (!/^https?:\/\//i.test(url)) return { dataUrl: '', file: '' };
+  try {
+    const { bytes, type } = await spotifyRequest(url, 'image/*');
+    if (!type.startsWith('image/') || !bytes.length || bytes.length > COVER_MAX_BYTES) {
+      return { dataUrl: '', file: '' };
+    }
+    const ext = type.includes('png') ? '.png' : type.includes('webp') ? '.webp' : '.jpg';
+    const file = `cover-${createHash('sha1').update(url).digest('hex').slice(0, 12)}${ext}`;
+    await fsp.mkdir(coversDir(), { recursive: true });
+    await fsp.writeFile(path.join(coversDir(), file), bytes);
+    return { dataUrl: `data:${type.split(';')[0]};base64,${bytes.toString('base64')}`, file };
+  } catch (err) {
+    log(`[spotify] could not load the cover: ${(err as Error).message}`);
+    return { dataUrl: '', file: '' };
+  }
+}
+
+/** Read the details only: Spotify sends no downloadable audio for a track. */
+async function inspectSpotify(link: SpotifyLink): Promise<SpotifyPreview> {
+  notifyLink('Reading the Spotify link…');
+  const oembed = parseSpotifyOembed(
+    await fetchSpotifyJson(`https://open.spotify.com/oembed?url=${encodeURIComponent(link.url)}`),
+  );
+  const page = await spotifyRequest(`https://open.spotify.com/embed/${link.kind}/${link.id}`, 'text/html');
+  const collection = mergeSpotifyMeta(parseSpotifyEmbedPage(page.bytes.toString('utf8')), oembed);
+  const cover = await fetchCover(collection.coverUrl || oembed.coverUrl);
+  return {
+    kind: collection.kind,
+    name: collection.name || oembed.title,
+    owner: collection.owner,
+    cover: cover.dataUrl,
+    coverFile: cover.file,
+    tracks: collection.tracks,
+    ignored: collection.ignored,
+  };
+}
+
+/** Ask yt-dlp for the same music, so the user can pick the right result. */
+async function searchSpotifyTrack(track: SpotifyTrack): Promise<SpotifyMatch[]> {
+  const exe = await ensureYtDlp();
+  const query = spotifySearchQuery(track);
+  notifyLink(`Searching for “${track.title}”…`);
+  const stdout = await new Promise<string>((resolve, reject) => {
+    const child = trackChild(
+      execFile(
+        exe,
+        ['-J', '--flat-playlist', '--no-warnings', '--playlist-end', '5', `ytsearch5:${query}`],
+        { windowsHide: true, timeout: 120000, maxBuffer: 32 * 1024 * 1024 },
+        (error, output, stderr) => {
+          const text = `${output ?? ''}${stderr ?? ''}`.trim();
+          if (error) reject(new Error(text || error.message));
+          else resolve(output ?? '');
+        },
+      ),
+    );
+    linkChild = child;
+  });
+  linkChild = null;
+  return parseYtDlpSearch(stdout);
 }
 
 function packSoundFrom(sound: Sound): PackSound {
@@ -1535,7 +1869,7 @@ async function bundleCurrentProfile(): Promise<ProfileBundle> {
     manifest: {
       format: PROFILE_FORMAT,
       version: PROFILE_VERSION,
-      app: 'Soundboard',
+      app: 'Sidetone',
       exportedAt: new Date().toISOString(),
       settings: library.settings as unknown as Record<string, unknown>,
       collections: [...library.scenes],
@@ -1717,10 +2051,10 @@ function diagnosticsReport(devices: unknown): string {
       }, progress ${update.progress}%`
     : 'Update: not started';
   return [
-    'Soundboard diagnostics',
+    'Sidetone diagnostics',
     `Created: ${new Date().toISOString()}`,
     `App: ${app.getVersion()} (${app.isPackaged ? 'installed' : 'development'})`,
-    `Windows: ${process.getSystemVersion()} (${process.arch})`,
+    `OS: ${process.getSystemVersion()} (${process.arch}, ${process.platform})`,
     `Electron: ${process.versions.electron} / Chromium ${process.versions.chrome}`,
     updateLine,
     `Update error: ${update?.error ?? 'none'}`,
@@ -1742,7 +2076,68 @@ function diagnosticsReport(devices: unknown): string {
 
 function registerIpc(): void {
   ipcMain.handle('library:get', () => library);
+
+  // The deck lives in this process: the window only asks for its state and hands
+  // over the images it draws. Every handler stays harmless while it is off.
+  const deckSnapshot = (): DeckSnapshot =>
+    deck?.snapshot() ?? {
+      enabled: false,
+      status: 'off',
+      message: 'The deck is off.',
+      device: null,
+      model: null,
+      slots: Array.from({ length: 36 }, () => ''),
+      side: ['', '', ''],
+      encoders: ['', '', ''],
+      selected: 0,
+      repeatMs: 150,
+    };
+  ipcMain.handle('deck:get', () => deckSnapshot());
+  ipcMain.handle('deck:setEnabled', (_event, enabled: unknown) => {
+    if (!deck) return deckSnapshot();
+    return deck.setEnabled(enabled === true);
+  });
+  ipcMain.handle('deck:setControl', (_event, payload: unknown) => {
+    if (!deck) return deckSnapshot();
+    const value = (payload ?? {}) as { kind?: unknown; index?: unknown; soundId?: unknown };
+    if (value.kind !== 'key' && value.kind !== 'side' && value.kind !== 'encoder') return deckSnapshot();
+    const soundId = typeof value.soundId === 'string' ? value.soundId : '';
+    return deck.setControl(value.kind, Number(value.index), soundId);
+  });
+  ipcMain.handle('deck:select', (_event, slot: unknown) => {
+    if (!deck) return deckSnapshot();
+    return deck.selectSlot(Number(slot));
+  });
+  if (process.env.SIDETONE_DECK_INJECT === '1') {
+    // A live check on real hardware cannot always press the deck. This feeds a
+    // report through the same decoder, and it exists only when the variable is
+    // set, so a normal run has no such channel.
+    ipcMain.handle('deck:inject', (_event, payload: unknown) => {
+      if (!deck || !Array.isArray(payload)) return false;
+      deck.receive(Buffer.from(payload.map((byte) => Number(byte) & 0xff)));
+      return true;
+    });
+  }
+  // The deck report is the one file a user can send back when a deck is not
+  // recognised: the HID devices, the model that was chosen and the first
+  // reports in hex. It goes to the clipboard, like the app diagnostics.
+  ipcMain.handle('deck:report', () => {
+    if (!deck) return '';
+    const text = deck.report();
+    clipboard.writeText(text);
+    log('[deck] report copied');
+    return text;
+  });
+  ipcMain.handle('deck:images', (_event, payload: unknown) => {
+    if (!deck || !Array.isArray(payload)) return;
+    for (const entry of payload) {
+      const value = (entry ?? {}) as { slot?: unknown; data?: unknown };
+      if (typeof value.data !== 'string') continue;
+      deck.pushImage(Number(value.slot), value.data);
+    }
+  });
   ipcMain.handle('library:hotkeyFailures', () => lastHotkeyFailures);
+  ipcMain.handle('env:fuse', () => linuxFuseReport());
   ipcMain.handle('library:refresh', async () => {
     const added = await scanSoundsFolder();
     return { added, missing: missingSoundIds() };
@@ -1794,12 +2189,12 @@ function registerIpc(): void {
 
     const stamp = new Date().toISOString().slice(0, 10);
     const picked = await dialog.showSaveDialog(win, {
-      title: selected ? 'Export selected sounds' : 'Export soundboard library',
+      title: selected ? 'Export selected sounds' : 'Export Sidetone library',
       defaultPath: path.join(
         app.getPath('documents'),
-        selected ? `Soundboard selection ${stamp}.sbpack` : `Soundboard library ${stamp}.sbpack`,
+        selected ? `Sidetone selection ${stamp}.sbpack` : `Sidetone library ${stamp}.sbpack`,
       ),
-      filters: [{ name: 'Soundboard library', extensions: ['sbpack'] }],
+      filters: [{ name: 'Sidetone library', extensions: ['sbpack'] }],
     });
     if (picked.canceled || !picked.filePath) return null;
     const filePath = /\.sbpack$/i.test(picked.filePath) ? picked.filePath : `${picked.filePath}.sbpack`;
@@ -1826,7 +2221,7 @@ function registerIpc(): void {
     const manifest: PackManifest = {
       format: PACK_FORMAT,
       version: PACK_VERSION,
-      app: 'Soundboard',
+      app: 'Sidetone',
       exportedAt: new Date().toISOString(),
       collections: selected ? library.scenes.filter((scene) => usedScenes.has(scene)) : library.scenes,
       sounds,
@@ -1840,7 +2235,7 @@ function registerIpc(): void {
     if (!win) return null;
     const picked = await dialog.showOpenDialog(win, {
       title: 'Import a soundboard library',
-      filters: [{ name: 'Soundboard library', extensions: ['sbpack', 'zip'] }],
+      filters: [{ name: 'Sidetone library', extensions: ['sbpack', 'zip'] }],
       properties: ['openFile'],
     });
     if (picked.canceled || !picked.filePaths[0]) return null;
@@ -1963,8 +2358,8 @@ function registerIpc(): void {
     const stamp = new Date().toISOString().slice(0, 10);
     const picked = await dialog.showSaveDialog(win, {
       title: 'Back up soundboard profile',
-      defaultPath: path.join(app.getPath('documents'), `Soundboard profile ${stamp}.${PROFILE_EXTENSION}`),
-      filters: [{ name: 'Soundboard profile', extensions: [PROFILE_EXTENSION] }],
+      defaultPath: path.join(app.getPath('documents'), `Sidetone profile ${stamp}.${PROFILE_EXTENSION}`),
+      filters: [{ name: 'Sidetone profile', extensions: [PROFILE_EXTENSION] }],
     });
     if (picked.canceled || !picked.filePath) return null;
     const filePath = new RegExp(`\\.${PROFILE_EXTENSION}$`, 'i').test(picked.filePath)
@@ -1983,7 +2378,7 @@ function registerIpc(): void {
     if (!win) return null;
     const picked = await dialog.showOpenDialog(win, {
       title: 'Restore a soundboard profile',
-      filters: [{ name: 'Soundboard profile', extensions: [PROFILE_EXTENSION] }],
+      filters: [{ name: 'Sidetone profile', extensions: [PROFILE_EXTENSION] }],
       properties: ['openFile'],
     });
     if (picked.canceled || !picked.filePaths[0]) return null;
@@ -2092,7 +2487,7 @@ function registerIpc(): void {
     const root = path.resolve(backupsDir());
     const target = path.resolve(dir);
     if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
-      throw new Error('That backup is outside the Soundboard backups folder.');
+      throw new Error('That backup is outside the Sidetone backups folder.');
     }
     let backupLibrary: Library;
     try {
@@ -2112,7 +2507,7 @@ function registerIpc(): void {
     const manifest: ProfileManifest = {
       format: PROFILE_FORMAT,
       version: PROFILE_VERSION,
-      app: 'Soundboard',
+      app: 'Sidetone',
       exportedAt: new Date().toISOString(),
       settings: backupLibrary.settings as unknown as Record<string, unknown>,
       collections: [...backupLibrary.scenes],
@@ -2334,6 +2729,20 @@ function registerIpc(): void {
     return fsp.readFile(path.join(soundsDir(), safe));
   });
 
+  // Cover art lives beside the library; the window gets it as a data URL.
+  ipcMain.handle('sounds:cover', async (_event, file: unknown) => {
+    const name = path.basename(String(file ?? ''));
+    if (!/^[a-z0-9][a-z0-9._-]*\.(?:jpg|jpeg|png|webp)$/i.test(name)) return '';
+    try {
+      const ext = path.extname(name).toLowerCase();
+      const type = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      const data = await fsp.readFile(path.join(coversDir(), name));
+      return `data:${type};base64,${data.toString('base64')}`;
+    } catch {
+      return '';
+    }
+  });
+
   ipcMain.handle('sounds:relink', async (_event, id: unknown) => {
     const sound = library.sounds.find((entry) => entry.id === String(id));
     if (!sound) throw new Error('That sound no longer exists.');
@@ -2439,6 +2848,8 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('tts:openSettings', async () => {
+    // Windows Settings has no Linux counterpart; the panel shows the package name instead.
+    if (!isWindows) return;
     await shell.openExternal('ms-settings:regionlanguage');
   });
 
@@ -2447,7 +2858,7 @@ function registerIpc(): void {
     const text = typeof value.text === 'string' ? value.text.trim().slice(0, 800) : '';
     if (!text) throw new Error('There is no text to speak.');
     const voice = typeof value.voice === 'string' ? value.voice : '';
-    const engine = value.engine === 'winrt' ? 'winrt' : 'sapi';
+    const engine = value.engine === 'winrt' ? 'winrt' : value.engine === 'espeak' ? 'espeak' : 'sapi';
     const rate = Math.max(-10, Math.min(10, Math.round(num(value.rate, 0))));
     return synthesizeTts(text, voice, engine, rate);
   });
@@ -2458,7 +2869,7 @@ function registerIpc(): void {
     const text = typeof value.text === 'string' ? value.text.trim().slice(0, 800) : '';
     if (!text) throw new Error('There is no text to save.');
     const voice = typeof value.voice === 'string' ? value.voice : '';
-    const engine = value.engine === 'winrt' ? 'winrt' : 'sapi';
+    const engine = value.engine === 'winrt' ? 'winrt' : value.engine === 'espeak' ? 'espeak' : 'sapi';
     const rate = Math.max(-10, Math.min(10, Math.round(num(value.rate, 0))));
     const label = text.replace(/\s+/g, ' ').slice(0, 80);
     const wav = await synthesizeTts(text, voice, engine, rate);
@@ -2511,6 +2922,62 @@ function registerIpc(): void {
     if (linkBusy) throw new Error('Wait for the current download to finish.');
     return updateYtDlp();
   });
+
+  ipcMain.handle('spotify:inspect', async (_event, payload: unknown) => {
+    const value = (payload ?? {}) as { url?: unknown };
+    const url = typeof value.url === 'string' ? value.url.trim() : '';
+    const link = parseSpotifyLink(url);
+    if (!link) throw new Error('That is not a Spotify track, album or playlist link.');
+    if (linkBusy) throw new Error('Wait for the current link to finish.');
+    linkBusy = true;
+    linkCancelled = false;
+    try {
+      return await inspectSpotify(link);
+    } finally {
+      linkBusy = false;
+      linkChild = null;
+    }
+  });
+
+  ipcMain.handle('spotify:search', async (_event, payload: unknown) => {
+    const value = (payload ?? {}) as { track?: unknown };
+    const track = sanitizeSpotifyTrack(value.track);
+    if (linkBusy) throw new Error('Wait for the current link to finish.');
+    linkBusy = true;
+    linkCancelled = false;
+    try {
+      return await searchSpotifyTrack(track);
+    } catch (err) {
+      throw new Error(spotifyFailure(track, (err as Error).message));
+    } finally {
+      linkBusy = false;
+      linkChild = null;
+    }
+  });
+
+  ipcMain.handle('spotify:download', async (_event, payload: unknown) => {
+    const value = (payload ?? {}) as { track?: unknown; url?: unknown; coverFile?: unknown; format?: unknown };
+    const url = typeof value.url === 'string' ? value.url.trim() : '';
+    if (!/^https?:\/\//i.test(url)) throw new Error('Pick a search result to download.');
+    const track = sanitizeSpotifyTrack(value.track);
+    const cover = typeof value.coverFile === 'string' ? value.coverFile : '';
+    const format: LinkFormat = value.format === 'm4a' || value.format === 'wav' ? value.format : 'mp3';
+    if (linkBusy) throw new Error('Another link is still downloading.');
+    linkBusy = true;
+    try {
+      return await downloadFromLink(url, format, {
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        cover,
+      });
+    } catch (err) {
+      throw new Error(spotifyFailure(track, (err as Error).message));
+    } finally {
+      linkBusy = false;
+      linkChild = null;
+    }
+  });
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -2532,6 +2999,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(async () => {
+    log(`[data] folder ${dataMove}`);
     protocol.handle('app', async (request) => {
       const url = new URL(request.url);
       const relative = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
@@ -2559,6 +3027,8 @@ if (!app.requestSingleInstanceLock()) {
     // Windows loopback: "System audio" records what the computer plays. The
     // handler picks the primary screen because only its audio is used.
     session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+      // Chromium has no loopback capture on Linux; use a monitor source instead.
+      if (!isWindows) return callback({});
       try {
         const sources = await desktopCapturer.getSources({
           types: ['screen'],
@@ -2589,6 +3059,14 @@ if (!app.requestSingleInstanceLock()) {
     });
     updaterStateReader = updater.getState;
     updater.registerIpc();
+    await ensureLinuxSink();
+    deck = createDeck({
+      userData: app.getPath('userData'),
+      appVersion: app.getVersion(),
+      log,
+      onState: (snapshot) => win?.webContents.send('deck:state', snapshot),
+      onAction: (action) => win?.webContents.send('deck:action', action),
+    });
     createWindow();
     createTray();
     updater.start();
@@ -2606,6 +3084,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('will-quit', () => {
+    deck?.shutdown();
+    deck = null;
     killChildren();
     tray?.destroy();
     tray = null;

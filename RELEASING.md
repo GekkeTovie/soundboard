@@ -1,6 +1,6 @@
 # Publish a release
 
-Soundboard is licensed under the GNU GPL, version 3. Every public build must come with the
+Sidetone is licensed under the GNU GPL, version 3. Every public build must come with the
 matching source. Run these steps in order.
 
 ## Which command does what
@@ -9,8 +9,17 @@ matching source. Run these steps in order.
 | --- | --- |
 | `npm run license:check` | Checks the license and notice text only. |
 | `npm run release:check` | Adds the clean tree, tag, origin and release note checks. |
-| `npm run dist` | Local installer, `Soundboard-Setup-<version>-local.exe`. Runs `license:check`. No tag is needed. |
+| `npm run dist` | Local installer, `Sidetone-Setup-<version>-local.exe`. Runs `license:check`. No tag is needed. |
 | `npm run dist:release` | Release installer. Runs `release:check`. |
+| `npm run dist:linux` | The AppImage, the `.deb` and the `.rpm` in `release/`. |
+| `npm run dist:linux:dir` | Only `release/linux-unpacked`, the input for the Arch package. |
+| `npm run package:arch` | The Arch package, `release/sidetone-<version>-1-x86_64.pkg.tar.zst`. Needs Arch and `base-devel`. |
+
+The Linux files need `rpm`, `fakeroot`, `binutils` and `xz-utils` on the build host (`sudo
+apt install rpm fakeroot binutils xz-utils`). `ar` from `binutils` is missing from a lean
+container, and fpm stops without it. The Arch package builds in a container when the host is not Arch:
+`docker run --rm -v "$PWD:/src" -v "$PWD/release:/out" archlinux:latest bash
+/src/packaging/arch/build-in-container.sh`.
 
 ## Before the tag
 
@@ -19,33 +28,38 @@ matching source. Run these steps in order.
 3. Write `release-notes/v<version>.md`. It must include this line, with the real tag:
 
    ```
-   Source: https://github.com/Dolfijn004/soundboard/tree/v<version>
+   Source: https://github.com/Dolfijn004/Sidetone/tree/v<version>
    ```
 
 4. Run `npm run license:check`. Every line must show `ok`.
 5. Commit and push `main`.
 
-## Tag and build
+## Merge and publish
 
-6. Tag the commit you will ship:
+6. Merge the pull request. A push to `main` runs the **publish** job. It reads the version
+   in `package.json`. When that version has no release yet, it makes the tag `v<version>`
+   on the merged commit, builds the installer and publishes the release. When the version
+   is already out, the job stops and says so. Bump the version in every pull request that
+   changes the app.
+7. You can still tag by hand:
 
    ```
    git tag v<version>
    git push origin v<version>
    ```
 
-7. Run `npm run release:check`. It also checks the clean tree, the tag on HEAD, the tag on
-   origin and the source line in the notes. Every line must show `ok`.
-8. Run `npm run dist:release` only if you want the installer on this computer. The tag
+   The same job publishes that tag. Run `npm run release:check` first to catch a dirty
+   tree or a missing notes file.
+8. Run `npm run dist:release` only if you want the installer on this computer. The
    workflow builds the same file, so a release does not need this step.
 
 ## Publish
 
-9. Wait for the **publish** job on the tag to finish. It builds the installer and puts
-   `Soundboard-Setup-<version>.exe`, `latest.yml` and the notes on the release.
+9. Wait for the **publish** job to finish. It builds the installer and puts
+   `Sidetone-Setup-<version>.exe`, `latest.yml` and the notes on the release.
 10. Open the public release page. Check that both files are there, that the notes show the
     source link, and that the tag page
-    `https://github.com/Dolfijn004/soundboard/tree/v<version>` gives the code that made
+    `https://github.com/Dolfijn004/Sidetone/tree/v<version>` gives the code that made
     this build.
 
 ## GitHub checks
@@ -56,10 +70,10 @@ matching source. Run these steps in order.
 A push of a `v*` tag also runs `npm run release:check`. So a tag with a dirty tree, a
 missing tag on `origin`, or notes without the source line turns red.
 
-After the check, the **publish** job builds the installer and uploads
-`Soundboard-Setup-<version>.exe`, `latest.yml` and the notes to the release. It uses the
-workflow's own token, so you do not need to add a secret. Do not upload the files by
-hand.
+The **publish** job runs on a push to `main` and on a `v*` tag. It makes the tag when it
+is missing, builds the installer and uploads `Sidetone-Setup-<version>.exe`, `latest.yml`
+and the notes to the release. It uses the workflow's own token, so you do not need a
+secret. Do not upload the files by hand.
 
 ## Rules
 
@@ -69,7 +83,7 @@ hand.
   testing only.
 - Never rename a `-local` file to the release name. Build again with `npm run dist:release`.
 - Never add a limit that the GPL does not allow, such as "no forks" or "no commercial
-  use". You can still ask people not to use the Soundboard name for their own build.
+  use". You can still ask people not to use the Sidetone name for their own build.
 - Keep the source download free and public. Do not delete old tags while an old installer
   is still offered.
 - Keep yt-dlp and ffmpeg as runtime downloads. If you ever pack ffmpeg into the installer,

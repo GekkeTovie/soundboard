@@ -1,11 +1,12 @@
 {
-  "name": "soundboard",
-  "productName": "Soundboard",
-  "version": "1.0.3",
+  "name": "sidetone",
+  "productName": "Sidetone",
+  "version": "1.0.10",
   "private": true,
   "license": "GPL-3.0-only",
-  "description": "Desktop soundboard with per-app audio routing, mic passthrough and global hotkeys",
+  "description": "Sidetone: a soundboard with per-app audio routing, mic passthrough and global hotkeys",
   "author": "Dolfijn",
+  "homepage": "https://github.com/Dolfijn004/Sidetone",
   "main": "dist/electron/main.js",
   "scripts": {
     "build": "node build.mjs",
@@ -15,7 +16,11 @@
     "icon": "node scripts/make-icon.mjs",
     "license:check": "node scripts/check-gpl.mjs",
     "release:check": "node scripts/check-gpl.mjs --strict",
+    "check:linux-paths": "node scripts/check-linux-paths.mjs",
     "dist": "node scripts/build-local.mjs",
+    "dist:linux": "npm run build && electron-builder --linux appimage deb rpm --publish never --config.productName=sidetone",
+    "dist:linux:dir": "npm run build && electron-builder --linux dir --publish never",
+    "package:arch": "bash packaging/arch/build.sh",
     "dist:release": "npm run release:check && npm run build && electron-builder --win nsis --publish never"
   },
   "build": {
@@ -28,6 +33,62 @@
       "dist/**/*",
       "assets/**/*"
     ],
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "AudioVideo",
+      "executableName": "sidetone",
+      "synopsis": "Soundboard with per-app audio routing and global hotkeys",
+      "description": "Sidetone plays sounds to a virtual sink so Discord and games hear them, with per-pad routing, a microphone passthrough, text to speech and global hotkeys.",
+      "desktop": {
+        "entry": {
+          "Name": "Sidetone",
+          "Comment": "Soundboard with per-app audio routing",
+          "Categories": "AudioVideo;Audio;",
+          "Keywords": "soundboard;audio;hotkeys;microphone;",
+          "StartupWMClass": "Sidetone"
+        }
+      },
+      "artifactName": "Sidetone-${version}.${ext}"
+    },
+    "deb": {
+      "maintainer": "Dolfijn",
+      "depends": [
+        "libgtk-3-0t64 | libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0t64 | libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "libusb-1.0-0",
+        "libayatana-appindicator3-1",
+        "ffmpeg",
+        "espeak-ng"
+      ],
+      "afterInstall": "packaging/deb/postinst.sh",
+      "afterRemove": "packaging/deb/postrm.sh"
+    },
+    "rpm": {
+      "maintainer": "Dolfijn",
+      "depends": [
+        "gtk3",
+        "libnotify",
+        "nss",
+        "libXScrnSaver",
+        "libXtst",
+        "xdg-utils",
+        "at-spi2-core",
+        "libsecret",
+        "libusb1",
+        "(libayatana-appindicator-gtk3 or libayatana-appindicator3-1)",
+        "(ffmpeg-free or ffmpeg)",
+        "espeak-ng"
+      ],
+      "afterInstall": "packaging/rpm/postinstall.sh",
+      "afterRemove": "packaging/rpm/postremove.sh"
+    },
     "win": {
       "target": [
         {
@@ -44,15 +105,19 @@
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
-      "artifactName": "Soundboard-Setup-${version}.${ext}",
+      "artifactName": "Sidetone-Setup-${version}.${ext}",
       "include": "build/installer.nsh",
       "deleteAppDataOnUninstall": false
     },
     "publish": {
       "provider": "github",
       "owner": "Dolfijn004",
-      "repo": "soundboard"
-    }
+      "repo": "Sidetone"
+    },
+    "npmRebuild": false,
+    "asarUnpack": [
+      "**/node_modules/node-hid/**"
+    ]
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
@@ -61,9 +126,11 @@
     "typescript": "^5.7.2"
   },
   "dependencies": {
-    "electron-updater": "6.8.12"
+    "electron-updater": "6.8.12",
+    "node-hid": "^3.4.0"
   },
   "allowScripts": {
-    "electron@33.4.11": true
+    "electron@33.4.11": true,
+    "node-hid@3.4.0": true
   }
 }

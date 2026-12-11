@@ -1,7 +1,9 @@
 name: Release checks
 
-# Checks every change. On a version tag it also builds the installer and
-# publishes the release, so nothing is uploaded by hand.
+# Checks every change. A push to main, or a v* tag, also publishes a release,
+# but only when the version in package.json is new. Nothing is uploaded by hand.
+# One release holds both installers: the Windows Setup exe and the Linux AppImage.
+# A pull request also builds the AppImage, so a Linux break shows before the merge.
 
 on:
   push:
@@ -10,6 +12,13 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+# A second push to the same branch waits for the first run to finish. Then it
+# reads the version, sees the release with both files, and stops. So two merges
+# cannot publish the same version at once.
+concurrency:
+  group: sidetone-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -46,11 +55,142 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: npm run release:check
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
-    runs-on: windows-latest
+  # Runs next to the Windows check on every pull request. The AppImage build is
+  # the part that would otherwise fail for the first time in the release run.
+  linux:
+    name: Linux build
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build and test
+        run: npm test
+
+      - name: Tools for the deb and the rpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot binutils xz-utils
+
+      - name: Build the AppImage, the deb and the rpm
+        run: |
+          npm run dist:linux
+          ls -l release/*.AppImage release/*.deb release/*.rpm release/latest-linux.yml
+
+      - name: Check the Linux install path
+        run: npm run check:linux-paths
+
+  # Reads the version, makes the tag, and creates the release with its notes.
+  # The two build jobs below add their own files to that release.
+  prepare:
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      skip: ${{ steps.state.outputs.skip }}
+    steps:
+      - name: Get the code and the tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read the version
+        id: release
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this version is already out
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          assets="$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if printf '%s\n' "$assets" | grep -qx 'latest.yml' \
+            && printf '%s\n' "$assets" | grep -q '\.exe$' \
+            && printf '%s\n' "$assets" | grep -q '\.AppImage$'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released with both installers. Nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the release notes
+        if: steps.state.outputs.skip != 'true'
+        run: |
+          test -f "release-notes/${{ steps.release.outputs.tag }}.md" || {
+            echo "release-notes/${{ steps.release.outputs.tag }}.md is missing. Add it before the version goes out."
+            exit 1
+          }
+
+      - name: Make the tag when it is missing
+        if: steps.state.outputs.skip != 'true'
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          if git ls-remote --tags origin "refs/tags/$tag" | grep -q .; then
+            echo "$tag already exists."
+          else
+            git tag "$tag"
+            git push origin "refs/tags/$tag"
+            echo "Created $tag on ${GITHUB_SHA}."
+          fi
+
+      - name: Create the release with its notes
+        if: steps.state.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          notes="release-notes/${tag}.md"
+          title="Sidetone ${tag}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file "$notes"
+          else
+            gh release create "$tag" --verify-tag --title "$title" --notes-file "$notes"
+          fi
+
+  # Both jobs run side by side and upload different files to the same release.
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+            command: npm run dist:release
+            files: release/Sidetone-Setup-*.exe release/latest.yml
+          - os: ubuntu-latest
+            name: Linux
+            command: npm run release:check && npm run dist:linux && npm run check:linux-paths
+            # latest-linux.yml lets the AppImage update itself; the deb and the
+            # rpm let the package manager do it.
+            files: release/Sidetone-*.AppImage release/Sidetone-*.deb release/Sidetone-*.rpm release/latest-linux.yml
+          - os: ubuntu-latest
+            name: Arch
+            # makepkg refuses to run as root, so the recipe builds in a container.
+            command: npm run release:check && npm run dist:linux:dir && docker run --rm -v "$PWD:/src" -v "$PWD/release:/out" archlinux:latest bash /src/packaging/arch/build-in-container.sh
+            files: release/*.pkg.tar.zst
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -68,21 +208,18 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Build the release installer
-        run: npm run dist:release
+      - name: Tools for the deb and the rpm
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot binutils xz-utils
 
-      - name: Publish the release
+      - name: Build the ${{ matrix.name }} installer
+        shell: bash
+        run: ${{ matrix.command }}
+
+      - name: Upload the ${{ matrix.name }} installer
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          notes="release-notes/${tag}.md"
-          title="Soundboard ${tag}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "$title" --notes-file "$notes"
-          else
-            gh release create "$tag" --verify-tag --title "$title" --notes-file "$notes"
-          fi
-          gh release upload "$tag" release/Soundboard-Setup-*.exe release/latest.yml --clobber
-          gh release view "$tag" --json url,assets --jq '.url, (.assets[].name)'
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" ${{ matrix.files }} --clobber

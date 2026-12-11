@@ -1,4 +1,5 @@
 import { AudioEngine } from './audio.js';
+import { mountDeck, type DeckPanel } from './deck.js';
 import { analyzeChannels } from './loudness.js';
 import { defaultSettings } from './types.js';
 import type {
@@ -16,22 +17,32 @@ import type {
   SortBy,
   Sound,
   SoundOutput,
+  SpotifyMatch,
+  SpotifyPreview,
+  SpotifyTrack,
+  TtsRequest,
   TtsVoice,
   UpdateState,
 } from './types.js';
 
 const AUDIO_EXT = new Set(['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'webm']);
-const CABLE_RE = /cable|vb-audio|voicemeeter|virtual|blackhole|loopback|soundflower/i;
+const CABLE_RE = /cable|vb-audio|voicemeeter|virtual|blackhole|loopback|soundflower|soundboard/i;
+const isWindows = window.api.platform === 'win32';
+const TTS_LINUX_HINT =
+  'Sidetone uses espeak-ng on Linux. Install it with sudo apt install espeak-ng (Debian/Ubuntu) or sudo pacman -S espeak-ng (Arch).';
 
 const engine = new AudioEngine(async (file) => {
   const data = await window.api.readAudio(file);
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
 });
 
+/** The deck card in Settings; null until the window is ready to draw it. */
+let deckPanel: DeckPanel | null = null;
+
 const state = {
   lib: { version: 1, sounds: [], scenes: [], settings: defaultSettings() } as Library,
   devices: [] as MediaDeviceInfo[],
-  view: 'sounds' as 'sounds' | 'routing' | 'settings',
+  view: 'sounds' as 'sounds' | 'deck' | 'routing' | 'settings',
   scene: 'all',
   query: '',
   editing: null as string | null,
@@ -49,6 +60,16 @@ const state = {
 };
 
 const peaks = new Map<string, Float32Array>();
+const coverCache = new Map<string, string>();
+
+/** Cover art is stored beside the library; load each file once per session. */
+async function loadCover(file: string): Promise<string> {
+  const known = coverCache.get(file);
+  if (known !== undefined) return known;
+  const data = await window.api.readCover(file);
+  coverCache.set(file, data);
+  return data;
+}
 let dragging: string | null = null;
 let draggingScene: string | null = null;
 let dismissPadMenu: (() => void) | null = null;
@@ -124,6 +145,12 @@ const linkSuccessEl = $<HTMLElement>('linkSuccess');
 const linkSuccessTitleEl = $<HTMLElement>('linkSuccessTitle');
 const linkSuccessMetaEl = $<HTMLElement>('linkSuccessMeta');
 const linkDoneButton = $<HTMLButtonElement>('btnLinkDone');
+const spotifyBlockEl = $<HTMLElement>('spotifyBlock');
+const spotifyCoverEl = $<HTMLImageElement>('spotifyCover');
+const spotifyNameEl = $<HTMLElement>('spotifyName');
+const spotifyMetaEl = $<HTMLElement>('spotifyMeta');
+const spotifyListEl = $<HTMLElement>('spotifyList');
+const spotifyCountEl = $<HTMLElement>('spotifyCount');
 const selectBtn = $<HTMLButtonElement>('btnSelect');
 const selectionBarEl = $<HTMLElement>('selectionBar');
 const selectionCountEl = $<HTMLElement>('selectionCount');
@@ -196,9 +223,11 @@ const openLogBtn = $<HTMLButtonElement>('btnOpenLog');
 const sourceBtn = $<HTMLButtonElement>('btnSource');
 const diagStatusEl = $<HTMLElement>('diagStatus');
 const soundsViewEl = $<HTMLElement>('soundsView');
+const deckViewEl = $<HTMLElement>('deckView');
 const routingViewEl = $<HTMLElement>('routingView');
 const settingsViewEl = $<HTMLElement>('settingsView');
 const navSoundsEl = $<HTMLButtonElement>('navSounds');
+const navDeckEl = $<HTMLButtonElement>('navDeck');
 const navRoutingEl = $<HTMLButtonElement>('navRouting');
 const navSettingsEl = $<HTMLButtonElement>('navSettings');
 const libCountEl = $<HTMLElement>('libCount');
@@ -245,9 +274,16 @@ function renderUpdateState(next: UpdateState): void {
 
   let message = 'Not checked yet.';
   let bad = false;
-  if (next.status === 'unavailable') message = 'Updates are available in the installed app.';
+  if (next.status === 'unavailable')
+    message = isWindows
+      ? 'Updates are available in the installed app.'
+      : 'This copy runs from the source tree. Update the checkout instead.';
   else if (next.status === 'checking') message = 'Checking for updates…';
-  else if (next.status === 'available') message = `Version ${next.availableVersion ?? 'new'} is available.`;
+  else if (next.status === 'available')
+    message =
+      next.mode === 'package'
+        ? `Version ${next.availableVersion ?? 'new'} is out${next.asset ? ` as ${next.asset}` : ''}. Install it with: ${next.command ?? 'your package manager'}`
+        : `Version ${next.availableVersion ?? 'new'} is available.`;
   else if (next.status === 'downloading') message = `Downloading ${next.progress}%…`;
   else if (next.status === 'ready') message = `Version ${next.availableVersion ?? 'new'} is ready. Restart to install.`;
   else if (next.status === 'up-to-date') message = "You're up to date.";
@@ -263,7 +299,7 @@ function renderUpdateState(next: UpdateState): void {
   updateProgressEl.value = next.progress;
 
   if (next.status === 'available') {
-    updateActionBtn.textContent = 'Download update';
+    updateActionBtn.textContent = next.mode === 'package' ? 'Copy command and open release' : 'Download update';
     updateActionBtn.disabled = false;
   } else if (next.status === 'ready') {
     updateActionBtn.textContent = 'Restart and install';
@@ -309,15 +345,17 @@ async function copyDiagnostics(): Promise<void> {
   }
 }
 
-type ViewName = 'sounds' | 'routing' | 'settings';
+type ViewName = 'sounds' | 'deck' | 'routing' | 'settings';
 
 function setView(view: ViewName): void {
   state.view = view;
   soundsViewEl.hidden = view !== 'sounds';
+  deckViewEl.hidden = view !== 'deck';
   routingViewEl.hidden = view !== 'routing';
   settingsViewEl.hidden = view !== 'settings';
   for (const [name, button] of [
     ['sounds', navSoundsEl],
+    ['deck', navDeckEl],
     ['routing', navRoutingEl],
     ['settings', navSettingsEl],
   ] as [ViewName, HTMLButtonElement][]) {
@@ -669,8 +707,8 @@ function updateRouteSummary(): void {
   cableCheckIconEl.classList.toggle('warnIcon', !cable);
   cableCheckBoardMarkEl.textContent = cable ? '✓' : '•';
   cableCheckBoardEl.textContent = cable
-    ? `Soundboard output → ${boardName}`
-    : `Soundboard output → ${boardName} (pick your cable)`;
+    ? `Sidetone output → ${boardName}`
+    : `Sidetone output → ${boardName} (pick your cable)`;
   cableCheckMicMarkEl.textContent = settings.micPassthrough ? '✓' : '•';
   cableCheckMicEl.textContent = settings.micPassthrough
     ? 'Mic passthrough → on'
@@ -687,7 +725,7 @@ function updateWarning(): void {
     problems.push('This Chromium build cannot select audio outputs, so everything plays on your system default device.');
   }
   if (!boardSel.value) {
-    problems.push('The soundboard is on your system default output — most voice-chat apps will not hear it. Pick your virtual cable as the soundboard output.');
+    problems.push('The soundboard is on your system default output — most voice-chat apps will not hear it. Pick your virtual cable as the Sidetone output.');
   } else if (!CABLE_RE.test(boardName)) {
     problems.push(`Sounds and mic are being sent to "${boardName}". If that is a speaker, use headphones to avoid feedback; if it is a cable, you are all set.`);
   }
@@ -1435,7 +1473,7 @@ function padFor(sound: Sound): HTMLElement {
     style: `--accent:${sound.color}`,
     'data-id': sound.id,
     draggable: manual ? 'true' : undefined,
-    title: `${sound.name}${missing ? ' (file missing)' : ''} — right-click for actions${manual ? ' · drag or Alt+←/→ to move' : ''}`,
+    title: `${sound.name}${sound.artist ? ` — ${sound.artist}` : ''}${sound.album ? ` · ${sound.album}` : ''}${missing ? ' (file missing)' : ''} — right-click for actions${manual ? ' · drag or Alt+←/→ to move' : ''}`,
   });
   if (manual) bindPadDrag(pad, sound);
   pad.addEventListener('contextmenu', (event) => {
@@ -1455,6 +1493,15 @@ function padFor(sound: Sound): HTMLElement {
       title: sound.duration ? `Full file length ${formatClock(sound.duration)}` : undefined,
     }),
   );
+
+  const art = sound.cover ? h('img', { class: 'padArt', alt: '', loading: 'lazy' }) : null;
+  if (art && sound.cover) {
+    void loadCover(sound.cover)
+      .then((src) => {
+        if (src) art.src = src;
+      })
+      .catch(() => undefined);
+  }
 
   const hit = h(
     'button',
@@ -1476,8 +1523,9 @@ function padFor(sound: Sound): HTMLElement {
         void trigger(sound);
       },
     },
-    h('span', { class: 'emoji', text: sound.emoji || '🔊' }),
+    art ?? h('span', { class: 'emoji', text: sound.emoji || '🔊' }),
     h('span', { class: 'name', text: sound.name }),
+    sound.artist ? h('span', { class: 'padArtist', text: sound.artist }) : null,
     meta,
   );
 
@@ -1612,6 +1660,7 @@ function renderAll(): void {
   renderScenes();
   renderGrid();
   renderEditor();
+  deckPanel?.render();
 }
 
 // ------------------------------------------------------------------ trigger
@@ -1638,6 +1687,7 @@ async function trigger(sound: Sound): Promise<void> {
     engine.stop(sound.id);
     pad?.classList.add('flash');
     window.setTimeout(() => pad?.classList.remove('flash'), 200);
+    deckPanel?.sync();
     return;
   }
   if (sound.playback === 'restart') engine.stop(sound.id);
@@ -1653,6 +1703,21 @@ async function trigger(sound: Sound): Promise<void> {
   save();
   pad?.classList.add('flash');
   window.setTimeout(() => pad?.classList.remove('flash'), 200);
+  deckPanel?.sync();
+}
+
+/**
+ * One more copy for a deck control that is held down. No toggle, no restart and
+ * no exclusive jump: the copies that already play keep going, so a held key
+ * sounds like a drum roll instead of a stutter.
+ */
+function startDeckCopy(sound: Sound): void {
+  if (state.missing.has(sound.id)) {
+    toast(`"${sound.name}" is missing its audio file. Use Locate to relink it.`, true);
+    return;
+  }
+  void engine.play(sound, padOutputTarget(sound));
+  deckPanel?.sync();
 }
 
 // ------------------------------------------------------------------- editor
@@ -1929,8 +1994,8 @@ function renderEditor(): void {
   const outputSelect = h(
     'select',
     { class: 'edSelect', 'aria-label': 'Pad output' },
-    h('option', { value: 'both', text: 'Soundboard and my headphones' }),
-    h('option', { value: 'board', text: 'Soundboard only (other people)' }),
+    h('option', { value: 'both', text: 'Sidetone and my headphones' }),
+    h('option', { value: 'board', text: 'Sidetone only (other people)' }),
     h('option', { value: 'monitor', text: 'My headphones only' }),
   ) as HTMLSelectElement;
   outputSelect.value = sound.output ?? 'both';
@@ -2563,7 +2628,7 @@ function globalHotkeyOwner(
   if (!key) return null;
   const entries: { slot: GlobalHotkeySlot; label: string; hotkey: string }[] = [
     { slot: 'panic', label: 'Stop everything', hotkey: state.lib.settings.panicHotkey },
-    { slot: 'show', label: 'Show Soundboard', hotkey: state.lib.settings.showHotkey },
+    { slot: 'show', label: 'Show Sidetone', hotkey: state.lib.settings.showHotkey },
     { slot: 'record', label: 'Record', hotkey: state.lib.settings.recordHotkey },
   ];
   return (
@@ -2606,6 +2671,7 @@ function assignHotkey(soundId: string, accelerator: string): boolean {
 
 function bindEvents(): void {
   navSoundsEl.addEventListener('click', () => setView('sounds'));
+  navDeckEl.addEventListener('click', () => setView('deck'));
   navRoutingEl.addEventListener('click', () => setView('routing'));
   navSettingsEl.addEventListener('click', () => setView('settings'));
 
@@ -2735,7 +2801,12 @@ function bindEvents(): void {
       (device) => device.kind === 'audiooutput' && device.deviceId && CABLE_RE.test(device.label),
     );
     if (!cable) {
-      toast('No virtual cable output found. Install VB-CABLE (or VoiceMeeter) and restart the app.', true);
+      toast(
+        isWindows
+          ? 'No virtual cable output found. Install VB-CABLE (or VoiceMeeter) and restart the app.'
+          : 'No virtual sink found. Create one with pactl load-module module-null-sink sink_name=Soundboard, then press Refresh.',
+        true,
+      );
       return;
     }
     state.lib.settings.boardDeviceId = cable.deviceId;
@@ -2743,7 +2814,7 @@ function bindEvents(): void {
     boardSel.value = cable.deviceId;
     save();
     void applyRouting(true);
-    toast(`Soundboard output → ${cable.label}`);
+    toast(`Sidetone output → ${cable.label}`);
   });
 
   $<HTMLButtonElement>('btnMicPerm').addEventListener('click', () => void grantAccess());
@@ -2805,7 +2876,29 @@ function bindEvents(): void {
     }
   });
   $<HTMLButtonElement>('btnTtsRefresh').addEventListener('click', () => void loadTtsVoices(true));
-  $<HTMLButtonElement>('btnTtsDutch').addEventListener('click', () => void window.api.openSpeechSettings());
+  const ttsDutchBtn = $<HTMLButtonElement>('btnTtsDutch');
+  // espeak-ng is installed by the package manager, so there is nothing to open.
+  if (!isWindows) ttsDutchBtn.hidden = true;
+  ttsDutchBtn.addEventListener('click', () => void window.api.openSpeechSettings());
+  if (!isWindows) $<HTMLElement>('ttsLinuxHint').hidden = false;
+  if (!isWindows) $<HTMLElement>('ttsLinuxHint').textContent = TTS_LINUX_HINT;
+  $<HTMLElement>('openAtLoginTitle').textContent = isWindows ? 'Start with Windows' : 'Start at login';
+  if (!isWindows) {
+    // The cable steps name Windows tools; Linux has the same thing as a sink.
+    $<HTMLElement>('platformName').textContent = 'Linux';
+    $<HTMLElement>('platformLine').textContent = 'Linux';
+    const steps: [string, string][] = [
+      ['cableStep1', '1. Create a sink: pactl load-module module-null-sink sink_name=Soundboard'],
+      ['cableStep2', '2. Pick Soundboard as the soundboard output.'],
+      ['cableStep3', "3. Set Discord's mic to Monitor of Soundboard."],
+    ];
+    for (const [id, text] of steps) $<HTMLElement>(id).textContent = text;
+    $<HTMLElement>('cableCheckDiscord').textContent = "Check in Discord: set its input to Monitor of Soundboard.";
+    $<HTMLElement>('cableCheckHint').textContent =
+      'A null sink is where sounds go in; Discord listens to its monitor.';
+    $<HTMLElement>('recordHint').textContent =
+      'Input covers microphones, line-in and virtual sinks. To record what the computer plays, pick the “Monitor of …” input of your sink.';
+  }
 
   $<HTMLButtonElement>('btnLinkClose').addEventListener('click', closeLink);
   linkDoneButton.addEventListener('click', closeLink);
@@ -2827,6 +2920,8 @@ function bindEvents(): void {
     save();
   });
   $<HTMLButtonElement>('btnLinkInfo').addEventListener('click', () => void inspectLink());
+  $<HTMLButtonElement>('btnSpotifyAll').addEventListener('click', () => setSpotifySelection(true));
+  $<HTMLButtonElement>('btnSpotifyNone').addEventListener('click', () => setSpotifySelection(false));
 
   boardSel.addEventListener('change', () => {
     state.lib.settings.boardDeviceId = boardSel.value;
@@ -2996,7 +3091,7 @@ function bindEvents(): void {
         state.capturingShow = false;
         save();
         refreshControls();
-        toast(`Show Soundboard: ${accelerator}`);
+        toast(`Show Sidetone: ${accelerator}`);
         return;
       }
 
@@ -3319,7 +3414,9 @@ function fillRecordSources(): void {
   );
   const options: [string, string][] = [['', 'System default input']];
   for (const device of inputs) options.push([device.deviceId, device.label || 'Unnamed input']);
-  options.push(['__system', 'System audio (what you hear)']);
+  // Chromium captures the computer's own output on Windows only. On Linux the
+  // PulseAudio/PipeWire "Monitor of …" input does the same job.
+  if (isWindows) options.push(['__system', 'System audio (what you hear)']);
   recordSourceEl.replaceChildren(...options.map(([value, label]) => h('option', { value, text: label })));
   recordSourceEl.value = options.some(([value]) => value === current) ? current : '';
   recordChannelEl.value =
@@ -3331,7 +3428,9 @@ function fillRecordSources(): void {
     ? 'Device names are hidden until you grant microphone access under Audio routing.'
     : recordSourceEl.value === '__system'
       ? 'Captures everything this computer plays, including the soundboard.'
-      : '';
+      : !isWindows && !inputs.some((device) => /monitor/i.test(device.label))
+        ? 'To record system audio on Linux, load a monitor source: pactl load-module module-null-sink sink_name=Soundboard, then pick “Monitor of Soundboard”.'
+        : '';
 }
 
 function rememberRecordSource(): void {
@@ -3689,8 +3788,9 @@ async function loadTtsVoices(force = false): Promise<void> {
     if (!voices.length) {
       ttsVoiceEl.append(h('option', { value: '', text: 'No voices installed' }));
       ttsVoiceHintEl.hidden = false;
-      ttsVoiceHintEl.textContent =
-        'No Windows voices were found. Open Windows Settings → Time & language → Language & region.';
+      ttsVoiceHintEl.textContent = isWindows
+        ? 'No Windows voices were found. Open Windows Settings → Time & language → Language & region.'
+        : `No espeak-ng voices were found. ${TTS_LINUX_HINT}`;
       return;
     }
     for (const voice of voices) {
@@ -3707,10 +3807,12 @@ async function loadTtsVoices(force = false): Promise<void> {
     ttsVoiceHintEl.hidden = !!dutch;
     ttsVoiceHintEl.textContent = dutch
       ? ''
-      : 'No Dutch voice on this PC yet. Windows Settings → Time & language → Language & region → Add a language → Nederlands, tick Speech, install it, then press Refresh voices.';
+      : isWindows
+        ? 'No Dutch voice on this PC yet. Windows Settings → Time & language → Language & region → Add a language → Nederlands, tick Speech, install it, then press Refresh voices.'
+        : 'No Dutch voice in espeak-ng. Install the language pack (for example sudo apt install espeak-ng-data) and press Refresh voices.';
   } catch (err) {
     ttsVoiceEl.replaceChildren(h('option', { value: '', text: 'Voices unavailable' }));
-    toast(`Could not list the Windows voices: ${(err as Error).message}`, true);
+    toast(`Could not list the voices: ${(err as Error).message}`, true);
   }
 }
 
@@ -3768,11 +3870,13 @@ async function speak(previewOnly: boolean): Promise<void> {
   }
 }
 
-function currentVoice(): { engine: 'sapi' | 'winrt'; id: string } {
+function currentVoice(): { engine: TtsRequest['engine']; id: string } {
   try {
     const parsed = JSON.parse(ttsVoiceEl.value) as [unknown, unknown];
     if (Array.isArray(parsed)) {
-      return { engine: parsed[0] === 'winrt' ? 'winrt' : 'sapi', id: String(parsed[1] ?? '') };
+      const engine =
+        parsed[0] === 'winrt' ? 'winrt' : parsed[0] === 'espeak' ? 'espeak' : 'sapi';
+      return { engine, id: String(parsed[1] ?? '') };
     }
   } catch {
     /* no voice selected */
@@ -4117,7 +4221,7 @@ function renderProfilePanel(): void {
   addProfileWarning(
     `Restoring replaces your current ${info.currentSounds} sound${info.currentSounds === 1 ? '' : 's'} and ${info.currentCollections} collection${
       info.currentCollections === 1 ? '' : 's'
-    }, plus all settings and hotkeys. A safety copy is written to the Soundboard backups folder first.`,
+    }, plus all settings and hotkeys. A safety copy is written to the Sidetone backups folder first.`,
     true,
   );
   if (!info.soundCount) {
@@ -4312,6 +4416,7 @@ function clearLinkPreview(): void {
   linkPreviewMetaEl.textContent = '';
   linkPreviewMetaEl.classList.remove('bad');
   linkStatusEl.textContent = '';
+  resetSpotifyPanel();
   clearLinkSuccess();
 }
 
@@ -4332,6 +4437,10 @@ async function inspectLink(): Promise<void> {
   if (!/^https?:\/\//i.test(url)) {
     toast('Paste a full http(s) link.', true);
     linkUrlEl.focus();
+    return;
+  }
+  if (isSpotifyLink(url)) {
+    await loadSpotifyPreview(url);
     return;
   }
   clearLinkSuccess();
@@ -4385,6 +4494,10 @@ async function downloadLink(): Promise<void> {
     linkUrlEl.focus();
     return;
   }
+  if (isSpotifyLink(url)) {
+    await spotifyAction(url);
+    return;
+  }
   const button = $<HTMLButtonElement>('btnLinkGo');
   const cancelButton = $<HTMLButtonElement>('btnLinkCancel');
   const label = button.textContent ?? 'Download and add';
@@ -4413,6 +4526,291 @@ async function downloadLink(): Promise<void> {
     cancelButton.hidden = true;
     linkStatusEl.textContent = '';
   }
+}
+
+// ------------------------------------------------------------ spotify importer
+
+const SPOTIFY_LINK_RE =
+  /^https?:\/\/open\.spotify\.com\/(?:embed\/)?(?:intl-[a-z]{2,3}(?:-[a-z]{2,4})?\/)?(?:track|album|playlist)\//i;
+
+type SpotifyRow = {
+  track: SpotifyTrack;
+  on: boolean;
+  matches: SpotifyMatch[];
+  pick: number;
+  status: string;
+  bad: boolean;
+};
+
+let spotifyState: {
+  url: string;
+  preview: SpotifyPreview;
+  rows: SpotifyRow[];
+  phase: 'preview' | 'matches';
+} | null = null;
+
+function isSpotifyLink(value: string): boolean {
+  return SPOTIFY_LINK_RE.test(value.trim());
+}
+
+function resetSpotifyPanel(): void {
+  spotifyState = null;
+  spotifyBlockEl.hidden = true;
+  spotifyListEl.replaceChildren();
+  spotifyNameEl.textContent = '';
+  spotifyMetaEl.textContent = '';
+  spotifyCountEl.textContent = '';
+  spotifyCoverEl.hidden = true;
+  spotifyCoverEl.removeAttribute('src');
+  $<HTMLButtonElement>('btnLinkGo').textContent = 'Download and add';
+}
+
+function updateSpotifyCount(): void {
+  if (!spotifyState) {
+    spotifyCountEl.textContent = '';
+    return;
+  }
+  const chosen = spotifyState.rows.filter((row) => row.on).length;
+  spotifyCountEl.textContent = `${chosen} of ${spotifyState.rows.length} selected`;
+}
+
+function setSpotifySelection(on: boolean): void {
+  if (!spotifyState) return;
+  for (const row of spotifyState.rows) row.on = on;
+  renderSpotifyRows();
+  updateSpotifyCount();
+}
+
+function renderSpotifyRows(): void {
+  if (!spotifyState) return;
+  const picking = spotifyState.phase === 'matches';
+  spotifyListEl.replaceChildren();
+  for (const row of spotifyState.rows) {
+    const check = h('input', {
+      type: 'checkbox',
+      class: 'spotifyCheck',
+      'aria-label': `Include ${row.track.title}`,
+    }) as HTMLInputElement;
+    check.checked = row.on;
+    check.addEventListener('change', () => {
+      row.on = check.checked;
+      updateSpotifyCount();
+    });
+    const copy = h(
+      'div',
+      { class: 'spotifyRowCopy' },
+      h('span', { class: 'spotifyRowTitle', text: row.track.title }),
+      h('span', {
+        class: 'spotifyRowMeta',
+        text: [row.track.artist, row.track.album, row.track.duration ? formatClock(row.track.duration) : '']
+          .filter(Boolean)
+          .join('  ·  '),
+      }),
+    );
+    const line = h(
+      'div',
+      { class: 'spotifyRow' },
+      check,
+      copy,
+      h('span', { class: row.bad ? 'spotifyRowState bad' : 'spotifyRowState', text: row.status }),
+    );
+    if (picking && row.matches.length) {
+      const pick = h('select', { class: 'edSelect spotifyPick', 'aria-label': `Result for ${row.track.title}` });
+      row.matches.forEach((match, index) => {
+        pick.append(
+          h('option', {
+            value: String(index),
+            text: [match.title, match.channel, match.duration ? formatClock(match.duration) : ''].filter(Boolean).join(' · '),
+          }),
+        );
+      });
+      pick.value = String(Math.min(row.pick, row.matches.length - 1));
+      pick.addEventListener('change', () => {
+        row.pick = Math.max(0, Number(pick.value) || 0);
+      });
+      line.append(pick);
+    }
+    spotifyListEl.append(line);
+  }
+  updateSpotifyCount();
+}
+
+function renderSpotifyPanel(): void {
+  if (!spotifyState) {
+    spotifyBlockEl.hidden = true;
+    return;
+  }
+  const { preview, rows } = spotifyState;
+  spotifyBlockEl.hidden = false;
+  if (preview.cover) {
+    spotifyCoverEl.src = preview.cover;
+    spotifyCoverEl.hidden = false;
+  } else {
+    spotifyCoverEl.hidden = true;
+  }
+  spotifyNameEl.textContent = preview.name;
+  const kind = preview.kind === 'playlist' ? 'Playlist' : preview.kind === 'album' ? 'Album' : 'Track';
+  const parts = [kind, preview.owner, `${rows.length} track${rows.length === 1 ? '' : 's'}`].filter(Boolean);
+  if (preview.ignored) parts.push(`${preview.ignored} entry skipped`);
+  spotifyMetaEl.textContent = parts.join('  ·  ');
+  renderSpotifyRows();
+}
+
+async function loadSpotifyPreview(url: string): Promise<void> {
+  if (linkBusy) return;
+  const button = $<HTMLButtonElement>('btnLinkGo');
+  const infoButton = $<HTMLButtonElement>('btnLinkInfo');
+  clearLinkSuccess();
+  linkPreviewEl.hidden = true;
+  linkBusy = true;
+  infoButton.disabled = true;
+  button.disabled = true;
+  button.textContent = 'Reading…';
+  linkStatusEl.textContent = 'Reading the Spotify link…';
+  try {
+    const preview = await window.api.inspectSpotify({ url });
+    spotifyState = {
+      url,
+      preview,
+      rows: preview.tracks.map((track) => ({ track, on: true, matches: [], pick: 0, status: '', bad: false })),
+      phase: 'preview',
+    };
+    renderSpotifyPanel();
+    button.textContent = 'Find matches';
+    linkStatusEl.textContent = preview.tracks.length
+      ? 'Spotify sends the track details, not the audio. Sidetone searches each track on YouTube, and you pick the right result.'
+      : 'Spotify listed no tracks for this link. Paste the separate track links instead.';
+    if (!preview.tracks.length) spotifyBlockEl.hidden = true;
+  } catch (err) {
+    resetSpotifyPanel();
+    linkStatusEl.textContent = '';
+    toast(`Could not read the Spotify link: ${cleanIpcError(err)}`, true);
+  } finally {
+    linkBusy = false;
+    infoButton.disabled = false;
+    button.disabled = false;
+  }
+}
+
+async function findSpotifyMatches(): Promise<void> {
+  if (!spotifyState || linkBusy) return;
+  const chosen = spotifyState.rows.filter((row) => row.on);
+  if (!chosen.length) {
+    toast('Select at least one track.', true);
+    return;
+  }
+  const stateNow = spotifyState;
+  const button = $<HTMLButtonElement>('btnLinkGo');
+  const cancelButton = $<HTMLButtonElement>('btnLinkCancel');
+  linkBusy = true;
+  button.disabled = true;
+  button.textContent = 'Searching…';
+  cancelButton.hidden = false;
+  try {
+    for (const [index, row] of chosen.entries()) {
+      row.status = 'Searching…';
+      row.bad = false;
+      renderSpotifyRows();
+      linkStatusEl.textContent = `Searching ${index + 1} of ${chosen.length}: ${row.track.title}`;
+      try {
+        const matches = await window.api.searchSpotify({ track: row.track });
+        row.matches = matches;
+        row.pick = 0;
+        if (matches.length) {
+          row.status = `${matches.length} result${matches.length === 1 ? '' : 's'}`;
+        } else {
+          row.bad = true;
+          row.status = 'No match found. Add this one by link instead.';
+        }
+      } catch (err) {
+        row.matches = [];
+        row.bad = true;
+        row.status = cleanIpcError(err);
+      }
+      renderSpotifyRows();
+    }
+    stateNow.phase = 'matches';
+    renderSpotifyRows();
+    const found = stateNow.rows.filter((row) => row.on && row.matches.length).length;
+    linkStatusEl.textContent = `Found a match for ${found} of ${chosen.length} track${chosen.length === 1 ? '' : 's'}. Check the list, then download.`;
+    button.textContent = found ? 'Download selected' : 'Find matches';
+  } finally {
+    linkBusy = false;
+    button.disabled = false;
+    cancelButton.hidden = true;
+  }
+}
+
+async function importSpotifyTracks(): Promise<void> {
+  if (!spotifyState || linkBusy) return;
+  const stateNow = spotifyState;
+  const chosen = stateNow.rows.filter((row) => row.on && row.matches.length);
+  if (!chosen.length) {
+    toast('No track has a match to download.', true);
+    return;
+  }
+  const button = $<HTMLButtonElement>('btnLinkGo');
+  const cancelButton = $<HTMLButtonElement>('btnLinkCancel');
+  const format = linkFormatEl.value as LinkFormat;
+  let added = 0;
+  const failed: string[] = [];
+  linkBusy = true;
+  button.disabled = true;
+  button.textContent = 'Downloading…';
+  cancelButton.hidden = false;
+  try {
+    for (const [index, row] of chosen.entries()) {
+      const match = row.matches[Math.min(row.pick, row.matches.length - 1)];
+      row.status = 'Downloading…';
+      row.bad = false;
+      renderSpotifyRows();
+      linkStatusEl.textContent = `Downloading ${index + 1} of ${chosen.length}: ${row.track.title}`;
+      try {
+        const sound = await window.api.downloadSpotify({
+          track: row.track,
+          url: match.url,
+          coverFile: stateNow.preview.coverFile,
+          format,
+        });
+        adoptSound(sound);
+        void fillDuration(sound);
+        added += 1;
+        row.status = 'Added';
+      } catch (err) {
+        // A failed track keeps its row, so nothing disappears without a reason.
+        const message = cleanIpcError(err);
+        row.status = message;
+        row.bad = true;
+        failed.push(message);
+      }
+      renderSpotifyRows();
+    }
+    renderAll();
+    save();
+    const summary = `${added} track${added === 1 ? '' : 's'} added${failed.length ? `, ${failed.length} failed` : ''}`;
+    linkStatusEl.textContent = failed.length
+      ? `${summary}. ${failed.slice(0, 3).join('  ·  ')}${failed.length > 3 ? '  ·  …' : ''}`
+      : summary;
+    if (added) toast(summary);
+    if (failed.length) toast(`${failed.length} track${failed.length === 1 ? '' : 's'} failed. See the list.`, true);
+  } finally {
+    linkBusy = false;
+    button.disabled = false;
+    button.textContent = 'Download selected';
+    cancelButton.hidden = true;
+  }
+}
+
+async function spotifyAction(url: string): Promise<void> {
+  if (!spotifyState || spotifyState.url !== url) {
+    await loadSpotifyPreview(url);
+    return;
+  }
+  if (spotifyState.phase === 'preview') {
+    await findSpotifyMatches();
+    return;
+  }
+  await importSpotifyTracks();
 }
 
 async function updateDownloader(): Promise<void> {
@@ -4542,6 +4940,15 @@ async function boot(): Promise<void> {
     /* the status bar simply shows no failures */
   }
   state.lib.settings = { ...defaultSettings(), ...state.lib.settings };
+  void window.api
+    .fuseStatus()
+    .then((fuse) => {
+      if (fuse.present || !fuse.hint) return;
+      const banner = $<HTMLElement>('fuseWarning');
+      banner.textContent = fuse.hint;
+      banner.hidden = false;
+    })
+    .catch(() => undefined);
   markLibrarySynced();
   await refreshFromDisk(false);
 
@@ -4557,6 +4964,7 @@ async function boot(): Promise<void> {
     voicesEl.textContent = count > 0 ? `${count} playing` : '';
     sideVoicesEl.textContent = count > 0 ? `${count} playing` : '';
     sideVoicesEl.hidden = count === 0;
+    deckPanel?.sync();
   };
   engine.onNotice = (message) => toast(message, true);
   engine.onMicEnded = handleMicLost;
@@ -4564,6 +4972,27 @@ async function boot(): Promise<void> {
   for (const type of ['pointerdown', 'keydown'] as const) {
     window.addEventListener(type, () => void engine.resume(), { once: true });
   }
+
+  deckPanel = mountDeck($<HTMLElement>('deckPage'), {
+    sounds: () => state.lib.sounds,
+    isPlaying: (id) => engine.isPlaying(id),
+    repeat: (sound) => startDeckCopy(sound),
+    stop: (soundId) => {
+      engine.stop(soundId);
+      deckPanel?.sync();
+    },
+    stopAll: () => void engine.stopAll(),
+    volume: (target) =>
+      target === 'sounds' ? state.lib.settings.soundsVolume : state.lib.settings.masterVolume,
+    setVolume: (target, value) => {
+      if (target === 'sounds') state.lib.settings.soundsVolume = value;
+      else state.lib.settings.masterVolume = value;
+      syncVolumeControls(state.lib.settings);
+      engine.setLevels(effectiveSettings());
+      save();
+    },
+    toast: (message, bad) => toast(message, bad),
+  });
 
   bindEvents();
   setView('sounds');

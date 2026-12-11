@@ -39,6 +39,12 @@ export type Sound = {
   lufs?: number;
   /** Linear sample peak (0..1) from the same measurement. */
   peak?: number;
+  /** Singer or band, filled in for tracks that came from Spotify. */
+  artist?: string;
+  /** Album name, filled in for tracks that came from a Spotify album. */
+  album?: string;
+  /** Cover art file in the covers folder. */
+  cover?: string;
 };
 
 export type SortBy = 'default' | 'name' | 'newest' | 'plays' | 'manual';
@@ -104,6 +110,9 @@ export type UpdateStatus =
   | 'up-to-date'
   | 'error';
 
+/** Which update path a copy uses: installer, AppImage, a distro package, or none. */
+export type UpdateMode = 'installer' | 'appimage' | 'package' | 'none';
+
 /** Keep in sync with electron/updater.ts. */
 export type UpdateState = {
   status: UpdateStatus;
@@ -111,6 +120,13 @@ export type UpdateState = {
   availableVersion?: string;
   progress: number;
   error?: string;
+  mode: UpdateMode;
+  /** The command that installs the new version with the package manager. */
+  command?: string;
+  /** The release file that belongs to this copy. */
+  asset?: string;
+  /** The release page, for the button in package mode. */
+  releasePage?: string;
 };
 
 /** One audio device as the renderer sees it, for the diagnostics report. */
@@ -198,18 +214,18 @@ export type FlushPayload = {
 };
 
 export type TtsVoice = {
-  /** SAPI voice name, or the WinRT voice id (a registry path). */
+  /** SAPI voice name, the WinRT voice id (a registry path), or an espeak-ng language. */
   id: string;
   name: string;
   culture: string;
   gender: string;
-  engine: 'sapi' | 'winrt';
+  engine: 'sapi' | 'winrt' | 'espeak';
 };
 
 export type TtsRequest = {
   text: string;
   voice: string;
-  engine: 'sapi' | 'winrt';
+  engine: 'sapi' | 'winrt' | 'espeak';
   rate: number;
 };
 
@@ -221,6 +237,33 @@ export type RecordingSaveRequest = {
 };
 
 export type LinkRequest = { url: string; format: LinkFormat };
+
+export type SpotifyKind = 'track' | 'album' | 'playlist';
+
+export type SpotifyTrack = {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  /** Length in seconds; 0 when Spotify did not send one. */
+  duration: number;
+  playable: boolean;
+};
+
+/** One yt-dlp result the user can pick for a Spotify track. */
+export type SpotifyMatch = { url: string; title: string; channel: string; duration: number };
+
+export type SpotifyPreview = {
+  kind: string;
+  name: string;
+  owner: string;
+  /** Cover art as a data URL for the panel. */
+  cover: string;
+  /** The stored cover file, reused for every imported track. */
+  coverFile: string;
+  tracks: SpotifyTrack[];
+  ignored: number;
+};
 
 export type LinkInfo = {
   title: string;
@@ -263,8 +306,69 @@ export function defaultSettings(): Settings {
   };
 }
 
+/** How the deck connection stands; keep in sync with electron/deck.ts. */
+export type DeckStatus = 'off' | 'busy' | 'missing' | 'unsupported' | 'connected' | 'error';
+
+/** The model the app drives, as the page needs it: key count, grid and picture. */
+export type DeckModelCard = {
+  id: string;
+  name: string;
+  keys: number;
+  displays: number;
+  side: number;
+  encoders: number;
+  cols: number;
+  rows: number;
+  image: { width: number; rotation: 0 | 90 | 180 | 270; format: 'jpeg' | 'bmp' };
+};
+
+export type DeckSnapshot = {
+  enabled: boolean;
+  status: DeckStatus;
+  message: string;
+  device: { name: string; serial: string } | null;
+  /** Null until a deck is recognised; the page then draws the Ajazz layout. */
+  model: DeckModelCard | null;
+  /** Sound id per screen key, or '' for a free slot. */
+  slots: string[];
+  /** Sound id per side key, or '' for its normal job. */
+  side: string[];
+  /** Sound id per encoder press, or '' for its normal job. */
+  encoders: string[];
+  selected: number;
+  /** How often a held control starts its sound again, in milliseconds. */
+  repeatMs: number;
+};
+
+/** What a press on the deck asks the window to do. */
+export type DeckAction =
+  | { type: 'press'; control: string; soundId: string }
+  | { type: 'release'; control: string }
+  | { type: 'stopAll' }
+  | { type: 'volume'; target: 'sounds' | 'master'; delta: number }
+  | { type: 'mute'; target: 'sounds' | 'master' }
+  | { type: 'select'; slot: number };
+
 export interface Api {
+  platform: string;
+  fuseStatus(): Promise<{ present: boolean; hint: string }>;
   getLibrary(): Promise<Library>;
+  getDeck(): Promise<DeckSnapshot>;
+  setDeckEnabled(enabled: boolean): Promise<DeckSnapshot>;
+  /** Points one key, side key or encoder at a sound, or at nothing. */
+  setDeckControl(
+    kind: 'key' | 'side' | 'encoder',
+    index: number,
+    soundId: string,
+  ): Promise<DeckSnapshot>;
+  selectDeckSlot(slot: number): Promise<DeckSnapshot>;
+  setDeckImages(images: { slot: number; data: string }[]): Promise<void>;
+  /** Copies the deck report (HID devices, chosen model, first reports) and returns it. */
+  copyDeckReport(): Promise<string>;
+  /** Feeds one deck report, for a live check without a finger. */
+  injectDeckReport(bytes: number[]): Promise<boolean>;
+  onDeckState(cb: (state: DeckSnapshot) => void): void;
+  onDeckAction(cb: (action: DeckAction) => void): void;
   patchSound(sound: Sound): Promise<SaveResult>;
   patchSettings(settings: Settings): Promise<SaveResult>;
   setScenes(scenes: string[]): Promise<SaveResult>;
@@ -285,6 +389,10 @@ export interface Api {
   openSpeechSettings(): Promise<void>;
   downloadLink(request: LinkRequest): Promise<Sound>;
   inspectLink(request: { url: string }): Promise<LinkInfo>;
+  inspectSpotify(request: { url: string }): Promise<SpotifyPreview>;
+  searchSpotify(request: { track: SpotifyTrack }): Promise<SpotifyMatch[]>;
+  downloadSpotify(request: { track: SpotifyTrack; url: string; coverFile: string; format: LinkFormat }): Promise<Sound>;
+  readCover(file: string): Promise<string>;
   cancelLink(): Promise<void>;
   updateYtDlp(): Promise<string>;
   exportLibrary(ids?: string[]): Promise<LibraryExportResult | null>;

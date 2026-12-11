@@ -6,17 +6,18 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:"
     />
-    <title>Soundboard</title>
+    <title>Sidetone</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="appShell">
-      <aside class="sidebar" aria-label="Soundboard">
+      <div id="fuseWarning" class="warn fuseBanner" hidden></div>
+      <aside class="sidebar" aria-label="Sidetone">
         <div class="sideBrand">
           <img class="logo" src="./app-icon.png" alt="" draggable="false" />
           <div class="sideBrandCopy">
-            <h1>Soundboard</h1>
-            <p>by Dolfijn · <span class="appVersion">v1.0.3</span></p>
+            <h1>Sidetone</h1>
+            <p>by Dolfijn · <span class="appVersion">v1.0.6</span></p>
           </div>
         </div>
 
@@ -27,6 +28,11 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 16 9 5 9-5"/></svg>
             <span>Sounds</span>
             <span class="navBadge" id="libCount">0</span>
+          </button>
+          <button class="navItem" id="navDeck" data-view="deck">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="7" rx="1.6"/><rect x="13" y="4" width="8" height="7" rx="1.6"/><rect x="3" y="13" width="8" height="7" rx="1.6"/><rect x="13" y="13" width="8" height="7" rx="1.6"/></svg>
+            <span>Deck</span>
+            <small class="navSub" id="deckNavState">Off</small>
           </button>
           <button class="navItem" id="navRouting" data-view="routing">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h7M15 6h5M4 12h3M11 12h9M4 18h9M17 18h3"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/></svg>
@@ -57,7 +63,7 @@
         <div class="sideFooter">
           <span>by Dolfijn</span>
           <span class="sideFooterSpacer"></span>
-          <span class="appVersion">v1.0.3</span>
+          <span class="appVersion">v1.0.6</span>
         </div>
       </aside>
 
@@ -127,7 +133,7 @@
                     <span class="hint">Per-pad routing can override this</span>
                   </div>
                   <div class="field">
-                    <label for="devBoard">Soundboard output <em>what other people hear</em></label>
+                    <label for="devBoard">Sidetone output <em>what other people hear</em></label>
                     <div class="row">
                       <select id="devBoard"></select>
                       <button id="btnCable" class="btn ghost" title="Pick a virtual cable automatically">Use cable</button>
@@ -167,9 +173,9 @@
                     </div>
                   </div>
                   <div class="helpSteps">
-                    <span>1. Install VB-CABLE and reboot if it asks.</span>
-                    <span>2. Pick your cable as the soundboard output.</span>
-                    <span>3. Set Discord's mic to CABLE Output.</span>
+                    <span id="cableStep1">1. Install VB-CABLE and reboot if it asks.</span>
+                    <span id="cableStep2">2. Pick your cable as the Sidetone output.</span>
+                    <span id="cableStep3">3. Set Discord's mic to CABLE Output.</span>
                   </div>
                 </section>
               </div>
@@ -226,16 +232,33 @@
                     <span class="hint" id="cableCheckState">Checking…</span>
                   </div>
                   <div class="checkRows">
-                    <div class="checkRow"><span class="checkMark" id="cableCheckBoardMark">•</span><span id="cableCheckBoard">Soundboard output</span></div>
+                    <div class="checkRow"><span class="checkMark" id="cableCheckBoardMark">•</span><span id="cableCheckBoard">Sidetone output</span></div>
                     <div class="checkRow manual"><span class="checkMark">↗</span><span id="cableCheckDiscord">Check in Discord: set its input to CABLE Output.</span></div>
                     <div class="checkRow"><span class="checkMark" id="cableCheckMicMark">•</span><span id="cableCheckMic">Mic passthrough off</span></div>
                   </div>
-                  <span class="hint">Cable Input is where sounds go in; Discord listens to CABLE Output.</span>
+                  <span class="hint" id="cableCheckHint">Cable Input is where sounds go in; Discord listens to CABLE Output.</span>
                 </section>
 
                 <div id="deviceWarning" class="warn" hidden></div>
               </div>
             </div>
+          </div>
+        </section>
+
+        <section class="view deckView" id="deckView" hidden>
+          <header class="pageHead">
+            <div class="pageHeadCopy">
+              <h2>Deck</h2>
+              <p id="deckSummary">Ajazz Stream Dock AKP03E</p>
+            </div>
+            <span class="statusPill" id="deckPill">
+              <span class="dot" id="deckPillDot"></span>
+              <span id="deckPillText">Off</span>
+            </span>
+          </header>
+
+          <div class="pageScroll">
+            <div class="deckPage" id="deckPage"></div>
           </div>
         </section>
 
@@ -245,7 +268,7 @@
               <h2>Settings</h2>
               <p>App behavior, shortcuts, data and updates.</p>
             </div>
-            <span class="versionPill"><span class="appVersion">v1.0.3</span> · Windows</span>
+            <span class="versionPill"><span class="appVersion">v1.0.6</span> · <span id="platformName">Windows</span></span>
           </header>
 
           <div class="pageScroll">
@@ -260,7 +283,7 @@
                     <input type="checkbox" id="chkCloseToTray" class="switch" />
                   </label>
                   <label class="switchRow">
-                    <span><strong>Start with Windows</strong><small>Open Soundboard when you sign in.</small></span>
+                    <span><strong id="openAtLoginTitle">Start with Windows</strong><small>Open Sidetone when you sign in.</small></span>
                     <input type="checkbox" id="chkOpenAtLogin" class="switch" />
                   </label>
                   <div class="field">
@@ -298,10 +321,10 @@
                   <div class="cardHead">
                     <div class="cardTitle"><span class="cardIcon" aria-hidden="true">✨</span><h3>About</h3></div>
                   </div>
-                  <span class="aboutName">Soundboard by Dolfijn</span>
-                  <span class="hint">Windows 10/11 64-bit · <span class="appVersion">v1.0.3</span></span>
+                  <span class="aboutName">Sidetone by Dolfijn</span>
+                  <span class="hint"><span id="platformLine">Windows 10/11 64-bit</span> · <span class="appVersion">v1.0.6</span></span>
                   <div class="row">
-                    <button id="btnSource" class="btn ghost small" title="Open the Soundboard source code on GitHub">Source code ↗</button>
+                    <button id="btnSource" class="btn ghost small" title="Open the Sidetone source code on GitHub">Source code ↗</button>
                   </div>
                 </section>
               </div>
@@ -312,7 +335,7 @@
                     <div class="cardTitle"><span class="cardIcon" aria-hidden="true">▤</span><h3>Library &amp; data</h3></div>
                     <span class="hint" id="settingsLibraryCount">0 sounds</span>
                   </div>
-                  <div class="pathRow"><span>%APPDATA%\Soundboard</span><span aria-hidden="true">📂</span></div>
+                  <div class="pathRow"><span>%APPDATA%\Sidetone</span><span aria-hidden="true">📂</span></div>
                   <div class="row">
                     <button id="btnFolder" class="btn ghost small">📂 Open folder</button>
                     <button id="btnExport" class="btn ghost small" title="Save every sound and collection as one shareable file">📦 Export</button>
@@ -344,7 +367,7 @@
                     <button id="btnUpdateAction" class="btn ghost small">Check for updates</button>
                   </div>
                   <progress id="updateProgress" class="updateProgress" max="100" value="0" hidden></progress>
-                  <span class="hint">Downloads from GitHub and is checked against the published SHA-512 before installing.</span>
+                  <span class="hint">The AppImage downloads from GitHub and is checked against the published SHA-512. Packages update through your package manager.</span>
                 </section>
 
                 <section class="card">
@@ -354,7 +377,7 @@
                   </div>
                   <div class="row wrapRow">
                     <button id="btnDiagnostics" class="btn ghost small" title="Copy the app version, update state, audio devices and the end of the log">📋 Copy diagnostics</button>
-                    <button id="btnOpenLog" class="btn ghost small" title="Open the folder that holds soundboard.log">📂 Open log folder</button>
+                    <button id="btnOpenLog" class="btn ghost small" title="Open the folder that holds sidetone.log">📂 Open log folder</button>
                   </div>
                   <span class="hint">The report holds no sound files. Paste it into your message when you report a problem.</span>
                 </section>
@@ -421,6 +444,7 @@
           <button id="btnTtsDutch" class="btn ghost small">Add a voice…</button>
         </div>
         <span id="ttsVoiceHint" class="hint" hidden></span>
+        <span id="ttsLinuxHint" class="hint" hidden></span>
       </div>
       <div class="edRow">
         <div class="edLabelRow"><label for="ttsRate">Rate</label><output id="outTtsRate">0</output></div>
@@ -455,7 +479,7 @@
       <div class="edRow">
         <label for="linkUrl">Link</label>
         <input id="linkUrl" class="edInput" type="url" spellcheck="false" placeholder="https://www.youtube.com/watch?v=…" />
-        <span class="hint">Only the first item of a playlist is imported.</span>
+        <span class="hint">A Spotify track, album or playlist link works too. Only the first item of a YouTube playlist is imported.</span>
       </div>
       <div class="edRow">
         <label for="linkFormat">Format</label>
@@ -468,6 +492,21 @@
       <div id="linkPreview" class="linkPreview" role="status" aria-live="polite" hidden>
         <div id="linkPreviewTitle" class="linkPreviewTitle"></div>
         <div id="linkPreviewMeta" class="linkPreviewMeta"></div>
+      </div>
+      <div id="spotifyBlock" class="spotifyBlock" hidden>
+        <div class="spotifyHead">
+          <img id="spotifyCover" class="spotifyCover" alt="" hidden />
+          <div class="spotifyHeadCopy">
+            <div id="spotifyName" class="linkPreviewTitle"></div>
+            <div id="spotifyMeta" class="linkPreviewMeta"></div>
+          </div>
+        </div>
+        <div class="row spotifyTools">
+          <button id="btnSpotifyAll" class="btn ghost small">All</button>
+          <button id="btnSpotifyNone" class="btn ghost small">None</button>
+          <span id="spotifyCount" class="hint"></span>
+        </div>
+        <div id="spotifyList" class="spotifyList" role="group" aria-label="Spotify tracks"></div>
       </div>
       <div id="linkSuccess" class="linkSuccess" role="status" aria-live="polite" hidden>
         <span class="linkSuccessCheck" aria-hidden="true">✓</span>
@@ -600,7 +639,7 @@
       <div class="drawerActions">
         <button id="btnRecordGo" class="btn primary">● Start recording</button>
         <p id="recordStatus" class="hint" aria-live="polite"></p>
-        <p class="hint">Input covers microphones, line-in, Stereo Mix and virtual cables. “System audio” records what this computer plays, including games and the soundboard itself.</p>
+        <p class="hint" id="recordHint">Input covers microphones, line-in, Stereo Mix and virtual cables. “System audio” records what this computer plays, including games and the soundboard itself.</p>
       </div>
     </aside>
 
