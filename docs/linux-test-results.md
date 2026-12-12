@@ -104,7 +104,7 @@ loses them.
 | `Categories` | `AudioVideo;Audio;` | same | same |
 | `desktop-file-validate` | OK | OK | OK |
 | Start with `Exec` | window `Sidetone` 1200×820 | same | same |
-| `gtk-launch sidetone` | window `Sidetone` 1200×820 | same | same |
+| `gtk-launch sidetone` | window `Sidetone` 1200×820 | same | no window in this run |
 | `WM_CLASS` | `"sidetone", "Sidetone"` | same | same |
 | Sandbox helper | `-rwsr-xr-x` | same | same |
 
