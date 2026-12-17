@@ -93,6 +93,25 @@ test('a profile round-trips settings, hotkeys, collections, favorites and sound 
   assert.deepEqual(parsed.hotkeyConflicts, []);
 });
 
+test('a profile round-trips artist, album and cover art', () => {
+  const audio = new Map([['airhorn.wav', Buffer.from('full profile audio')]]);
+  const covers = new Map([['cover-0123456789ab.png', Buffer.from('cover image')]]);
+  const parsed = parseProfile(
+    createProfile(
+      profileManifest({
+        sounds: [profileSound({ artist: 'The Band', album: 'Loud', cover: 'cover-0123456789ab.png' })],
+      }),
+      audio,
+      covers,
+    ),
+  );
+  const [sound] = parsed.manifest.sounds;
+  assert.equal(sound.artist, 'The Band');
+  assert.equal(sound.album, 'Loud');
+  assert.equal(sound.cover, 'cover-0123456789ab.png');
+  assert.deepEqual(parsed.covers.get('cover-0123456789ab.png'), Buffer.from('cover image'));
+});
+
 test('profile parsing reports sounds whose audio is missing', () => {
   const parsed = parseProfile(
     createProfile(
@@ -176,7 +195,7 @@ test('a shared .sbpack cannot be opened as a private profile', () => {
     },
     new Map(),
   );
-  assert.throws(() => parseProfile(pack), /shared \.sbpack, not a private Soundboard profile/i);
+  assert.throws(() => parseProfile(pack), /shared \.sbpack, not a private Sidetone profile/i);
 });
 
 test('a profile from a newer app version is rejected', () => {
@@ -184,4 +203,34 @@ test('a profile from a newer app version is rejected', () => {
     () => parseProfile(createProfile(profileManifest({ version: PROFILE_VERSION + 1 }), new Map())),
     /newer version/i,
   );
+});
+
+test('the pages and folders of the deck travel with the profile', () => {
+  const deck = {
+    page: 1,
+    pages: [
+      { name: 'MAIN', keys: ['clap', 'folder:folder-1', ''] },
+      { name: 'ENCOUNTER', keys: ['dice'] },
+    ],
+    folders: [{ id: 'folder-1', name: 'Taunts', sounds: ['laugh', 'folder:folder-2', ''] }],
+    openFolder: 'folder-1',
+  };
+  const parsed = parseProfile(createProfile(profileManifest({ deck }), new Map([['airhorn.wav', Buffer.from('x')]])));
+  assert.equal(parsed.manifest.deck.page, 1);
+  assert.deepEqual(parsed.manifest.deck.pages.map((page) => page.name), ['MAIN', 'ENCOUNTER']);
+  assert.equal(parsed.manifest.deck.pages[0].keys[1], 'folder:folder-1');
+  assert.equal(parsed.manifest.deck.folders[0].name, 'Taunts');
+  assert.equal(parsed.manifest.deck.folders[0].sounds[0], 'laugh');
+  assert.equal(parsed.manifest.deck.folders[0].sounds[1], '', 'a folder never holds another folder');
+  assert.equal(parsed.manifest.deck.folders[0].sounds.length, 36, 'room for the largest deck');
+  assert.equal(parsed.manifest.deck.openFolder, 'folder-1');
+});
+
+test('a profile without a board, or with a broken one, still loads', () => {
+  const none = parseProfile(createProfile(profileManifest(), new Map()));
+  assert.equal(none.manifest.deck, null);
+  const broken = parseProfile(
+    createProfile(profileManifest({ deck: { pages: 'nope', folders: [] } }), new Map()),
+  );
+  assert.equal(broken.manifest.deck, null, 'a board that cannot be read is left out, not fatal');
 });

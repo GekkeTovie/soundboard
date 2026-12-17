@@ -1,96 +1,15 @@
+import type { Library, Settings, Sound } from './shared/helpers.js';
+
+export { TTS_MAX_TEXT, defaultSettings } from './shared/helpers.js';
+export type { Library, Settings, Sound } from './shared/helpers.js';
+
 export type SoundOutput = 'both' | 'board' | 'monitor';
 export type PlaybackMode = 'overlap' | 'restart' | 'exclusive';
 export type RecordChannel = 'both' | 'left' | 'right';
 
-export type Sound = {
-  id: string;
-  name: string;
-  file: string;
-  emoji: string;
-  color: string;
-  volume: number;
-  /** Where this pad plays: the virtual cable, your headphones, or both. */
-  output: SoundOutput;
-  /** What happens when the pad is triggered while it is already playing. */
-  playback: PlaybackMode;
-  /** A second trigger (pad or hotkey) stops the pad instead of playing it again. */
-  toggle: boolean;
-  scene: string;
-  hotkey: string;
-  trimStart: number;
-  trimEnd: number;
-  loop: boolean;
-  favorite: boolean;
-  createdAt: number;
-  /** Position used by the manual sort mode; lower comes first. */
-  order: number;
-  duration: number;
-  /** How many times the pad was triggered. */
-  plays: number;
-  /** Playback rate: 1 = normal, 0.5 = half speed (lower pitch), 2 = double speed (higher pitch). */
-  speed: number;
-  /** Peak-normalize the file when it plays, so quiet clips are audible and loud ones do not clip. */
-  normalize: boolean;
-  /** Fade-in length in milliseconds. */
-  fadeIn: number;
-  /** Fade-out length in milliseconds. */
-  fadeOut: number;
-  /** Integrated loudness in LUFS, measured once from the file. */
-  lufs?: number;
-  /** Linear sample peak (0..1) from the same measurement. */
-  peak?: number;
-};
-
 export type SortBy = 'default' | 'name' | 'newest' | 'plays' | 'manual';
 
 export type LinkFormat = 'mp3' | 'm4a' | 'wav';
-
-export type Settings = {
-  boardDeviceId: string;
-  boardDeviceLabel: string;
-  monitorDeviceId: string;
-  monitorDeviceLabel: string;
-  micDeviceId: string;
-  micDeviceLabel: string;
-  micPassthrough: boolean;
-  micVolume: number;
-  duckSounds: boolean;
-  /** Mic level (dBFS) that starts ducking. Release happens 6 dB below this. */
-  duckThreshold: number;
-  /** How far sounds drop while talking: 0.65 = 65% quieter. */
-  duckAmount: number;
-  sortBy: SortBy;
-  linkFormat: LinkFormat;
-  localMonitor: boolean;
-  /** Every pad before the final mix. */
-  soundsVolume: number;
-  /** The final mixed output, after mic and sound levels. */
-  masterVolume: number;
-  ttsVoice: string;
-  ttsRate: number;
-  /** Global accelerator that stops every sound from any app. */
-  panicHotkey: string;
-  /** Global accelerator that brings the window back; empty means none. */
-  showHotkey: string;
-  /** Global accelerator that starts and stops a recording. */
-  recordHotkey: string;
-  /** Audio input device id, or `__system` for the computer's own output. */
-  recordSourceId: string;
-  recordSourceLabel: string;
-  /** Which side of a stereo source to record. */
-  recordChannel: RecordChannel;
-  /** Keep the app in the tray when the window is closed. */
-  closeToTray: boolean;
-  /** Start with Windows. Off unless the user opts in. */
-  openAtLogin: boolean;
-};
-
-export type Library = {
-  version: number;
-  sounds: Sound[];
-  scenes: string[];
-  settings: Settings;
-};
 
 export type SaveResult = { hotkeyFailures: string[] };
 
@@ -104,6 +23,9 @@ export type UpdateStatus =
   | 'up-to-date'
   | 'error';
 
+/** Which update path a copy uses: installer, AppImage, a distro package, or none. */
+export type UpdateMode = 'installer' | 'appimage' | 'package' | 'none';
+
 /** Keep in sync with electron/updater.ts. */
 export type UpdateState = {
   status: UpdateStatus;
@@ -111,7 +33,16 @@ export type UpdateState = {
   availableVersion?: string;
   progress: number;
   error?: string;
+  mode: UpdateMode;
+  /** The command that installs the new version with the package manager. */
+  command?: string;
+  /** The release file that belongs to this copy. */
+  asset?: string;
+  /** The release page, for the button in package mode. */
+  releasePage?: string;
 };
+
+export type CableInstallResult = { ok: boolean; message: string };
 
 /** One audio device as the renderer sees it, for the diagnostics report. */
 export type DiagnosticsDevice = { kind: string; label: string; deviceId: string };
@@ -198,18 +129,18 @@ export type FlushPayload = {
 };
 
 export type TtsVoice = {
-  /** SAPI voice name, or the WinRT voice id (a registry path). */
+  /** SAPI voice name, the WinRT voice id (a registry path), or an espeak-ng language. */
   id: string;
   name: string;
   culture: string;
   gender: string;
-  engine: 'sapi' | 'winrt';
+  engine: 'sapi' | 'winrt' | 'espeak';
 };
 
 export type TtsRequest = {
   text: string;
   voice: string;
-  engine: 'sapi' | 'winrt';
+  engine: 'sapi' | 'winrt' | 'espeak';
   rate: number;
 };
 
@@ -222,6 +153,33 @@ export type RecordingSaveRequest = {
 
 export type LinkRequest = { url: string; format: LinkFormat };
 
+export type SpotifyKind = 'track' | 'album' | 'playlist';
+
+export type SpotifyTrack = {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  /** Length in seconds; 0 when Spotify did not send one. */
+  duration: number;
+  playable: boolean;
+};
+
+/** One yt-dlp result the user can pick for a Spotify track. */
+export type SpotifyMatch = { url: string; title: string; channel: string; duration: number };
+
+export type SpotifyPreview = {
+  kind: string;
+  name: string;
+  owner: string;
+  /** Cover art as a data URL for the panel. */
+  cover: string;
+  /** The stored cover file, reused for every imported track. */
+  coverFile: string;
+  tracks: SpotifyTrack[];
+  ignored: number;
+};
+
 export type LinkInfo = {
   title: string;
   uploader: string;
@@ -232,44 +190,153 @@ export type LinkInfo = {
   live: boolean;
 };
 
-export function defaultSettings(): Settings {
-  return {
-    boardDeviceId: '',
-    boardDeviceLabel: '',
-    monitorDeviceId: '',
-    monitorDeviceLabel: '',
-    micDeviceId: '',
-    micDeviceLabel: '',
-    micPassthrough: false,
-    micVolume: 1,
-    duckSounds: true,
-    duckThreshold: -38,
-    duckAmount: 0.65,
-    sortBy: 'default',
-    linkFormat: 'mp3',
-    localMonitor: true,
-    soundsVolume: 1,
-    masterVolume: 1,
-    ttsVoice: '',
-    ttsRate: 0,
-    panicHotkey: 'Control+Alt+Escape',
-    showHotkey: '',
-    recordHotkey: '',
-    recordSourceId: '',
-    recordSourceLabel: '',
-    recordChannel: 'both',
-    closeToTray: true,
-    openAtLogin: false,
-  };
-}
+/** How the deck connection stands; keep in sync with electron/deck.ts. */
+export type DeckStatus = 'off' | 'busy' | 'missing' | 'unsupported' | 'connected' | 'error';
+
+/** The model the app drives, as the page needs it: key count, grid and picture. */
+export type DeckModelCard = {
+  id: string;
+  name: string;
+  keys: number;
+  displays: number;
+  side: number;
+  encoders: number;
+  cols: number;
+  rows: number;
+  image: { width: number; rotation: 0 | 90 | 180 | 270; format: 'jpeg' | 'bmp' };
+};
+
+/** One page of screen keys, with the name the user gave it. */
+export type DeckPageCard = {
+  name: string;
+  /** Sound id, `folder:<id>`, or '' for a free key. */
+  keys: string[];
+};
+
+/** One folder of sounds. A folder holds sounds, never another folder. */
+export type DeckFolderCard = {
+  id: string;
+  name: string;
+  /** Sound id per key of the folder, or ''. */
+  sounds: string[];
+};
+
+/** One fixed navigation key: the page before, back, or the page after. */
+export type DeckNavJob = 'prev' | 'back' | 'next';
+export type DeckNavCard = { job: DeckNavJob; kind: 'key' | 'side'; index: number };
+
+export type DeckSnapshot = {
+  enabled: boolean;
+  status: DeckStatus;
+  message: string;
+  device: { name: string; serial: string } | null;
+  /** Null until a deck is recognised; the page then draws the Ajazz layout. */
+  model: DeckModelCard | null;
+  /** Every page of the board, in order. */
+  pages: DeckPageCard[];
+  /** The page that is on the deck right now. */
+  page: number;
+  /** Every folder of the board, in the order the user made them. */
+  folders: DeckFolderCard[];
+  /** The folder that is open on the deck, or '' when a page is shown. */
+  openFolder: string;
+  /** Sound id or `folder:<id>` per screen key of what the deck shows. */
+  slots: string[];
+  /** Screen keys that show a sound; the others are the navigation bar. */
+  soundKeys: number;
+  /** The navigation bar of the model, in fixed places on every page. */
+  nav: DeckNavCard[];
+  /** Sound id per side key, or '' for its normal job. */
+  side: string[];
+  /** Sound id per encoder press, or '' for its normal job. */
+  encoders: string[];
+  selected: number;
+  /** How often a held control starts its sound again, in milliseconds. */
+  repeatMs: number;
+  /** The last change that can be undone, and how many are kept. */
+  undo: { label: string; count: number } | null;
+  /** The change an undo took away, so it can be put back. */
+  redo: { label: string; count: number } | null;
+  /** The last thing that happened to the undo list, for the line on the page. */
+  last: { label: string; kind: 'change' | 'undo' | 'redo'; seq: number } | null;
+};
+
+/** What a press on the deck asks the window to do. */
+export type DeckAction =
+  | { type: 'press'; control: string; soundId: string }
+  | { type: 'release'; control: string }
+  | { type: 'stopAll' }
+  | { type: 'page'; delta: number }
+  | { type: 'nav'; job: DeckNavJob }
+  | { type: 'folder'; folder: string }
+  | { type: 'volume'; target: 'sounds' | 'master'; delta: number }
+  | { type: 'mute'; target: 'sounds' | 'master' }
+  | { type: 'select'; slot: number };
+
+/** What bringing the Stream Dock board over did, for the line on the page. */
+export type DeckImportResult = {
+  ok: boolean;
+  message: string;
+  sounds: number;
+  pages: number;
+  /** The names of the sounds whose file is not on this PC. */
+  missing: string[];
+};
 
 export interface Api {
+  platform: string;
+  fuseStatus(): Promise<{ present: boolean; hint: string }>;
   getLibrary(): Promise<Library>;
+  getDeck(): Promise<DeckSnapshot>;
+  setDeckEnabled(enabled: boolean): Promise<DeckSnapshot>;
+  /** Points one key, side key or encoder at a sound, or at nothing. */
+  setDeckControl(
+    kind: 'key' | 'side' | 'encoder',
+    index: number,
+    soundId: string,
+  ): Promise<DeckSnapshot>;
+  selectDeckSlot(slot: number): Promise<DeckSnapshot>;
+  /** Turns, picks, adds, removes or renames a page of the board. */
+  setDeckPage(
+    payload:
+      | { type: 'select'; index: number }
+      | { type: 'turn'; delta: number }
+      | { type: 'add' }
+      | { type: 'remove'; index?: number }
+      | { type: 'rename'; index?: number; name: string }
+      /** The same press the deck's navigation bar makes. */
+      | { type: 'nav'; job: DeckNavJob },
+  ): Promise<DeckSnapshot>;
+  /** Makes, names, opens, places or deletes a folder of the board. */
+  setDeckFolder(
+    payload:
+      | { type: 'add'; name?: string; slot?: number }
+      | { type: 'rename'; id: string; name: string }
+      | { type: 'remove'; id: string }
+      | { type: 'open'; id: string }
+      | { type: 'close' }
+      | { type: 'place'; id: string; slot: number },
+  ): Promise<DeckSnapshot>;
+  /** Puts the board back the way it was before the last change a user regrets. */
+  undoDeck(): Promise<DeckSnapshot>;
+  /** Puts back the change an undo took away. */
+  redoDeck(): Promise<DeckSnapshot>;
+  /** Reads the Stream Dock app's soundboard into this library and the deck pages. */
+  importStreamDockBoard(): Promise<DeckImportResult>;
+  setDeckImages(images: { slot: number; data: string }[]): Promise<void>;
+  /** Copies the deck report (HID devices, chosen model, first reports) and returns it. */
+  copyDeckReport(): Promise<string>;
+  /** Feeds one deck report, for a live check without a finger. */
+  injectDeckReport(bytes: number[]): Promise<boolean>;
+  onDeckState(cb: (state: DeckSnapshot) => void): void;
+  onDeckAction(cb: (action: DeckAction) => void): void;
   patchSound(sound: Sound): Promise<SaveResult>;
   patchSettings(settings: Settings): Promise<SaveResult>;
   setScenes(scenes: string[]): Promise<SaveResult>;
   importFiles(): Promise<ImportResult>;
   importBuffers(items: { name: string; data: Uint8Array }[]): Promise<ImportResult>;
+  /** The local path of a file dropped from the operating system. */
+  pathForFile(file: File): string;
   readAudio(file: string): Promise<Uint8Array>;
   deleteSound(id: string): Promise<DeleteResult>;
   deleteSounds(ids: string[]): Promise<DeleteResult>;
@@ -285,6 +352,10 @@ export interface Api {
   openSpeechSettings(): Promise<void>;
   downloadLink(request: LinkRequest): Promise<Sound>;
   inspectLink(request: { url: string }): Promise<LinkInfo>;
+  inspectSpotify(request: { url: string }): Promise<SpotifyPreview>;
+  searchSpotify(request: { track: SpotifyTrack }): Promise<SpotifyMatch[]>;
+  downloadSpotify(request: { track: SpotifyTrack; url: string; coverFile: string; format: LinkFormat }): Promise<Sound>;
+  readCover(file: string): Promise<string>;
   cancelLink(): Promise<void>;
   updateYtDlp(): Promise<string>;
   exportLibrary(ids?: string[]): Promise<LibraryExportResult | null>;
@@ -300,6 +371,14 @@ export interface Api {
   openLogFolder(): Promise<void>;
   /** Opens the public source repository in the default browser. */
   openSource(): Promise<void>;
+  /** Downloads and runs VB-Audio's own VB-CABLE setup. Windows only. */
+  installVbCable(): Promise<CableInstallResult>;
+  /** Makes the Soundboard sink again. Linux only. */
+  createCableSink(): Promise<CableInstallResult>;
+  /** Opens the VB-CABLE page, which the vendor's licence asks the app to name. */
+  openCableSite(): Promise<void>;
+  /** The progress line, e.g. "Windows asks for permission…". */
+  onCableState(cb: (state: { message: string }) => void): void;
   getUpdateState(): Promise<UpdateState>;
   checkForUpdates(): Promise<void>;
   downloadUpdate(): Promise<void>;
@@ -314,6 +393,8 @@ export interface Api {
   onStopAll(cb: () => void): void;
   onRecordToggle(cb: () => void): void;
   onFolderImport(cb: (sound: Sound) => void): void;
+  /** Every sound a board import added, in one message. */
+  onSoundsImported(cb: (sounds: Sound[]) => void): void;
 }
 
 declare global {

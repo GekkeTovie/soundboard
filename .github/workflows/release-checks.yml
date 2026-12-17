@@ -1,7 +1,11 @@
 name: Release checks
 
-# Checks every change. On a version tag it also builds the installer and
-# publishes the release, so nothing is uploaded by hand.
+# Checks every change. A push to main, or a v* tag, also publishes a release,
+# but only when the version in package.json is new. Nothing is uploaded by hand.
+# A manual run does the same build and install tests, but publishes nothing.
+# One release holds every file: the Windows Setup exe, the AppImage, the deb,
+# the rpm, the Arch package and the two update feeds.
+# A pull request also builds the AppImage, so a Linux break shows before the merge.
 
 on:
   push:
@@ -9,7 +13,15 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  # A manual run builds and tests every file, but makes no tag and no release.
   workflow_dispatch:
+
+# A second push to the same branch waits for the first run to finish. Then it
+# reads the version, sees the release with all its files, and stops. So two merges
+# cannot publish the same version at once.
+concurrency:
+  group: sidetone-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -42,15 +54,181 @@ jobs:
       - name: License and notice text
         run: npm run license:check
 
+      # The local build makes the same Setup exe; its name ends in -local.
+      - name: Build the Setup exe
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: npm run dist
+
+      - name: Install and start the app on Windows
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: pwsh tests/containers/windows-install-test.ps1
+
+      - name: Keep the test logs
+        if: failure() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-pull-request
+          path: tests-out/
+          if-no-files-found: ignore
+
       - name: Release checks
         if: startsWith(github.ref, 'refs/tags/v')
         run: npm run release:check
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: check
-    runs-on: windows-latest
+  # Runs next to the Windows check on every pull request. The AppImage build is
+  # the part that would otherwise fail for the first time in the release run.
+  linux:
+    name: Linux build
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build and test
+        run: npm test
+
+      - name: Tools for the deb and the rpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot binutils xz-utils
+
+      - name: Build the AppImage, the deb and the rpm
+        run: |
+          npm run dist:linux
+          ls -l release/*.AppImage release/*.deb release/*.rpm release/latest-linux.yml
+
+      - name: Check the Linux install path
+        run: npm run check:linux-paths
+
+  # Reads the version, makes the tag, and creates the release with its notes.
+  # The three build jobs below add their own files to that release.
+  prepare:
+    # A manual run builds and tests the files, but makes no tag and no release.
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      skip: ${{ steps.state.outputs.skip }}
+    steps:
+      - name: Get the code and the tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read the version
+        id: release
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether this version is already out
+        id: state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Manual run: build and test only. No tag and no release."
+            exit 0
+          fi
+          tag="${{ steps.release.outputs.tag }}"
+          assets="$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if printf '%s\n' "$assets" | grep -qx 'latest.yml' \
+            && printf '%s\n' "$assets" | grep -qx 'latest-linux.yml' \
+            && printf '%s\n' "$assets" | grep -q '\.exe$' \
+            && printf '%s\n' "$assets" | grep -q '\.AppImage$' \
+            && printf '%s\n' "$assets" | grep -q '\.deb$' \
+            && printf '%s\n' "$assets" | grep -q '\.rpm$' \
+            && printf '%s\n' "$assets" | grep -q '\.pkg\.tar\.zst$'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released with all seven files. Nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the release notes
+        if: steps.state.outputs.skip != 'true'
+        run: |
+          test -f "release-notes/${{ steps.release.outputs.tag }}.md" || {
+            echo "release-notes/${{ steps.release.outputs.tag }}.md is missing. Add it before the version goes out."
+            exit 1
+          }
+
+      - name: Make the tag when it is missing
+        if: steps.state.outputs.skip != 'true' && github.event_name != 'workflow_dispatch'
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          if git ls-remote --tags origin "refs/tags/$tag" | grep -q .; then
+            echo "$tag already exists."
+          else
+            git tag "$tag"
+            git push origin "refs/tags/$tag"
+            echo "Created $tag on ${GITHUB_SHA}."
+          fi
+
+      - name: Create the release with its notes
+        if: steps.state.outputs.skip != 'true' && github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.release.outputs.tag }}"
+          notes="release-notes/${tag}.md"
+          title="Sidetone ${tag}"
+          # --latest keeps the updater's feed on this release. Without it, a
+          # release made while a draft or a failed run existed can stay without
+          # the latest mark, and then no app finds the new files.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes-file "$notes" --latest
+          else
+            gh release create "$tag" --verify-tag --title "$title" --notes-file "$notes" --latest
+          fi
+
+  # All three jobs run side by side and upload different files to the same release.
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+            command: npm run dist:release
+            files: release/Sidetone-Setup-*.exe release/latest.yml
+          - os: ubuntu-latest
+            name: Linux
+            command: npm run release:check && npm run dist:linux && npm run check:linux-paths
+            # latest-linux.yml lets the AppImage update itself; the deb and the
+            # rpm let the package manager do it.
+            files: release/Sidetone-*.AppImage release/Sidetone-*.deb release/Sidetone-*.rpm release/latest-linux.yml
+          - os: ubuntu-latest
+            name: Arch
+            # makepkg refuses to run as root, so the recipe builds in a container.
+            command: npm run release:check && npm run dist:linux:dir && docker run --rm -v "$PWD:/src" -v "$PWD/release:/out" archlinux:latest bash /src/packaging/arch/build-in-container.sh
+            files: release/*.pkg.tar.zst
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # A manual run tests the release build without a tag on HEAD.
+      RELEASE_CHECK_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
     permissions:
       contents: write
     steps:
@@ -68,21 +246,177 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Build the release installer
-        run: npm run dist:release
+      - name: Tools for the deb and the rpm
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot binutils xz-utils
 
-      - name: Publish the release
+      - name: Build the ${{ matrix.name }} installer
+        shell: bash
+        run: ${{ matrix.command }}
+
+      # The AppImage carries its own entry and icon links; unpack it and compare
+      # them with the docs. The deb and the rpm are read from the installed
+      # package a few steps below, and the AppImage is started there too.
+      - name: Check the AppImage menu entry and icons
+        if: matrix.name == 'Linux'
+        shell: bash
+        run: bash tests/containers/appimage-check.sh release/Sidetone-*.AppImage
+
+      # One image per distro, built at the same time. The first run of the day
+      # builds them; a warm runner has them already.
+      - name: Build the test images
+        if: matrix.name != 'Windows'
+        shell: bash
+        run: |
+          builds=()
+          if [ "${{ matrix.name }}" = 'Arch' ]; then
+            docker build -f tests/containers/Dockerfile.arch -t sb-arch tests/containers & builds+=("$!")
+          else
+            docker build -f tests/containers/Dockerfile.ubuntu -t sb-ubuntu tests/containers & builds+=("$!")
+            docker build -f tests/containers/Dockerfile.fedora -t sb-fedora tests/containers & builds+=("$!")
+          fi
+          status=0
+          for pid in "${builds[@]}"; do wait "$pid" || status=1; done
+          exit "$status"
+
+      # The release is held back until each package installs and starts. The
+      # cases run at the same time, each in its own container, so the job waits
+      # for the slowest one and not for their sum. A case writes its log to
+      # tests-out/<distro>-<case>.log and its result to results.tsv.
+      - name: Install and start the packages
+        if: matrix.name != 'Windows'
+        shell: bash
+        env:
+          # The update check downloads the AppImage of the last release.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          mount=(-v "$PWD:/src:ro" -v "$PWD/release:/pkg:ro" -v "$PWD/tests-out:/out")
+          mkdir -p tests-out
+          : > tests-out/results.tsv
+          pids=()
+          # run <distro> <case> <image> [docker args...]: start one case.
+          run() {
+            local distro="$1" case="$2" image="$3"
+            shift 3
+            docker run --rm "${mount[@]}" "$@" -e CASE="$case" -e DISTRO="$distro" \
+              "$image" bash /src/tests/containers/linux-packages.sh \
+              > "tests-out/${distro}-${case}.out" 2>&1 &
+            pids+=("${distro}-${case}:$!")
+          }
+          # Wait on the cases in the order they started, and keep each result.
+          finish() {
+            local failed=0 entry
+            for entry in "${pids[@]}"; do
+              if wait "${entry#*:}"; then
+                printf '%s\tPASS\n' "${entry%%:*}" >> tests-out/results.tsv
+              else
+                printf '%s\tFAIL\n' "${entry%%:*}" >> tests-out/results.tsv
+                failed=1
+              fi
+            done
+            return "$failed"
+          }
+          case "${{ matrix.name }}" in
+            Linux)
+              ls -l "release/Sidetone-${version}.deb" "release/Sidetone-${version}.rpm" \
+                "release/Sidetone-${version}.AppImage" || exit 1
+              run ubuntu deb sb-ubuntu -e "FILE=/pkg/Sidetone-${version}.deb"
+              # The AppImage is the file a user starts from the desktop, so it is
+              # started here too and its window class is checked.
+              run ubuntu appimage sb-ubuntu -e "FILE=/pkg/Sidetone-${version}.AppImage"
+              run fedora rpm sb-fedora -e "FILE=/pkg/Sidetone-${version}.rpm"
+              # The last release updates itself to this build from a local feed;
+              # the window class of the file it leaves behind is checked too.
+              tag="v${version}"
+              prev_tag="$(gh release list --limit 5 --json tagName --jq '.[].tagName' \
+                | grep -vx "$tag" | head -1 || true)"
+              if [ -n "$prev_tag" ]; then
+                mkdir -p tests-out/prev tests-out/update-feed
+                gh release download "$prev_tag" --pattern '*.AppImage' --dir tests-out/prev
+                cp "release/Sidetone-${version}.AppImage" release/latest-linux.yml tests-out/update-feed/
+                # The updater replaces the AppImage that is running, so the file
+                # needs a real FUSE mount; the device and the capability alone
+                # were refused by the runner.
+                run ubuntu appimage-update-current sb-ubuntu --privileged \
+                  -e "PREV=/out/prev/$(ls tests-out/prev | head -1)" \
+                  -e "FILE=/pkg/Sidetone-${version}.AppImage" \
+                  -e FEED=/out/update-feed
+              fi
+              ;;
+            Arch)
+              ls -l "release/sidetone-${version}-1-x86_64.pkg.tar.zst" || exit 1
+              run arch pacman sb-arch \
+                -e "FILE=/pkg/sidetone-${version}-1-x86_64.pkg.tar.zst"
+              ;;
+          esac
+          finish
+
+      # The same script the pull request check runs: a clean install on a clean runner.
+      - name: Install and start the app on Windows
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: pwsh tests/containers/windows-install-test.ps1
+
+      # The run page shows one row per case and the window class it read, so a
+      # reader does not download anything to see what broke. A case that failed
+      # shows its last lines here too.
+      - name: Summarize the install checks
+        if: always() && matrix.name != 'Windows'
+        shell: bash
+        run: |
+          [ -s tests-out/results.tsv ] || exit 0
+          {
+            echo "### ${{ matrix.name }} install checks"
+            echo
+            echo "| Case | Result | Window class |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r name result; do
+            log="tests-out/${name}.log"
+            class="$(sed -n 's/^=== WM_CLASS: //p' "$log" 2>/dev/null | tail -1)"
+            same="$(sed -n 's/^PASS the window class matches //p' "$log" 2>/dev/null | tail -1)"
+            if [ -n "$same" ]; then
+              class="${class} (same as $same)"
+            elif [ -z "$class" ]; then
+              class="not read"
+            fi
+            printf '| `%s` | %s | %s |\n' "$name" "$result" "$class" >> "$GITHUB_STEP_SUMMARY"
+          done < tests-out/results.tsv
+          while IFS=$'\t' read -r name result; do
+            if [ "$result" = PASS ]; then continue; fi
+            log="tests-out/${name}.log"
+            if [ ! -s "$log" ]; then log="tests-out/${name}.out"; fi
+            {
+              echo
+              echo "<details><summary><code>$name</code>, the last lines</summary>"
+              echo
+              echo '```'
+              tail -40 "$log" 2>/dev/null
+              echo '```'
+              echo
+              echo '</details>'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done < tests-out/results.tsv
+
+      # The logs only: tests-out also holds the previous AppImage and the update
+      # feed, which added about 200 MB to every failed run.
+      - name: Keep the test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.name }}
+          path: |
+            tests-out/*.log
+            tests-out/*.out
+            tests-out/*.jsonl
+          if-no-files-found: ignore
+
+      - name: Upload the ${{ matrix.name }} installer
+        if: github.event_name != 'workflow_dispatch'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          notes="release-notes/${tag}.md"
-          title="Soundboard ${tag}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "$title" --notes-file "$notes"
-          else
-            gh release create "$tag" --verify-tag --title "$title" --notes-file "$notes"
-          fi
-          gh release upload "$tag" release/Soundboard-Setup-*.exe release/latest.yml --clobber
-          gh release view "$tag" --json url,assets --jq '.url, (.assets[].name)'
+        run: gh release upload "${{ needs.prepare.outputs.tag }}" ${{ matrix.files }} --clobber

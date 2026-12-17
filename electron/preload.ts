@@ -1,12 +1,37 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 const api = {
+  /** The renderer needs this for the few labels and options that differ per OS. */
+  platform: process.platform,
+  /** Whether FUSE is present, with the install hint the window shows when it is not. */
+  fuseStatus: () => ipcRenderer.invoke('env:fuse'),
   getLibrary: () => ipcRenderer.invoke('library:get'),
+  getDeck: () => ipcRenderer.invoke('deck:get'),
+  setDeckEnabled: (enabled: boolean) => ipcRenderer.invoke('deck:setEnabled', enabled),
+  setDeckControl: (kind: string, index: number, soundId: string) =>
+    ipcRenderer.invoke('deck:setControl', { kind, index, soundId }),
+  selectDeckSlot: (slot: number) => ipcRenderer.invoke('deck:select', slot),
+  setDeckPage: (payload: unknown) => ipcRenderer.invoke('deck:page', payload),
+  setDeckFolder: (payload: unknown) => ipcRenderer.invoke('deck:folder', payload),
+  undoDeck: () => ipcRenderer.invoke('deck:undo'),
+  redoDeck: () => ipcRenderer.invoke('deck:redo'),
+  importStreamDockBoard: () => ipcRenderer.invoke('deck:import'),
+  setDeckImages: (images: { slot: number; data: string }[]) => ipcRenderer.invoke('deck:images', images),
+  copyDeckReport: () => ipcRenderer.invoke('deck:report'),
+  injectDeckReport: (bytes: number[]) => ipcRenderer.invoke('deck:inject', bytes),
+  onDeckState: (cb: (state: unknown) => void) => {
+    ipcRenderer.on('deck:state', (_event, state: unknown) => cb(state));
+  },
+  onDeckAction: (cb: (action: unknown) => void) => {
+    ipcRenderer.on('deck:action', (_event, action: unknown) => cb(action));
+  },
   patchSound: (sound: unknown) => ipcRenderer.invoke('library:patchSound', sound),
   patchSettings: (settings: unknown) => ipcRenderer.invoke('library:patchSettings', settings),
   setScenes: (scenes: unknown) => ipcRenderer.invoke('library:setScenes', scenes),
   importFiles: () => ipcRenderer.invoke('sounds:import'),
   importBuffers: (items: { name: string; data: Uint8Array }[]) => ipcRenderer.invoke('sounds:importBuffers', items),
+  pathForFile: (file: unknown) =>
+    webUtils.getPathForFile(file as Parameters<typeof webUtils.getPathForFile>[0]),
   readAudio: (file: string) => ipcRenderer.invoke('sounds:read', file),
   deleteSound: (id: string) => ipcRenderer.invoke('library:deleteSound', id),
   deleteSounds: (ids: string[]) => ipcRenderer.invoke('library:deleteSounds', ids),
@@ -25,6 +50,15 @@ const api = {
   downloadLink: (request: { url: string; format: 'mp3' | 'm4a' | 'wav' }) =>
     ipcRenderer.invoke('link:download', request),
   inspectLink: (request: { url: string }) => ipcRenderer.invoke('link:inspect', request),
+  inspectSpotify: (request: { url: string }) => ipcRenderer.invoke('spotify:inspect', request),
+  searchSpotify: (request: { track: unknown }) => ipcRenderer.invoke('spotify:search', request),
+  downloadSpotify: (request: {
+    track: unknown;
+    url: string;
+    coverFile: string;
+    format: 'mp3' | 'm4a' | 'wav';
+  }) => ipcRenderer.invoke('spotify:download', request),
+  readCover: (file: string) => ipcRenderer.invoke('sounds:cover', file),
   cancelLink: () => ipcRenderer.invoke('link:cancel'),
   updateYtDlp: () => ipcRenderer.invoke('link:update'),
   exportLibrary: (ids?: string[]) => ipcRenderer.invoke('library:export', ids ? { ids } : undefined),
@@ -39,6 +73,12 @@ const api = {
   copyDiagnostics: (devices: unknown) => ipcRenderer.invoke('diag:copy', devices),
   openLogFolder: () => ipcRenderer.invoke('diag:openLog'),
   openSource: () => ipcRenderer.invoke('app:openSource'),
+  installVbCable: () => ipcRenderer.invoke('cable:install'),
+  createCableSink: () => ipcRenderer.invoke('cable:createSink'),
+  openCableSite: () => ipcRenderer.invoke('app:openCableSite'),
+  onCableState: (cb: (state: unknown) => void) => {
+    ipcRenderer.on('cable:state', (_event, state: unknown) => cb(state));
+  },
   getUpdateState: () => ipcRenderer.invoke('updates:getState'),
   checkForUpdates: () => ipcRenderer.invoke('updates:check'),
   downloadUpdate: () => ipcRenderer.invoke('updates:download'),
@@ -63,6 +103,9 @@ const api = {
   },
   onRecordToggle: (cb: () => void) => {
     ipcRenderer.on('record:toggle', () => cb());
+  },
+  onSoundsImported: (cb: (sounds: unknown) => void) => {
+    ipcRenderer.on('sounds:imported', (_event, sounds: unknown) => cb(sounds));
   },
   onFolderImport: (cb: (sound: unknown) => void) => {
     ipcRenderer.on('sounds:watched', (_event, sound: unknown) => cb(sound));
