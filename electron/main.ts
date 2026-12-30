@@ -21,6 +21,7 @@ import { createUpdater, type UpdateState } from './updater.js';
 import { createWhatsNew, hasExistingAppData } from './whats-new.js';
 import { moveDataFolder, renameLogFiles, type MoveResult } from './data-move.js';
 import { createDeck } from './deck.js';
+import { createDeckBridge, type DeckBridge } from './deck-bridge.js';
 import {
   AUDIO_EXT,
   autoBackupsDir,
@@ -145,6 +146,8 @@ let themeService: ThemeService | null = null;
 let themeCssStore: ThemeCssStore | null = null;
 let themeShutdownDone = false;
 let themeShutdownPromise: Promise<void> | null = null;
+/** Tells a SideTone Camera FX companion about deck presses; null when disabled. */
+let deckBridge: DeckBridge | null = null;
 
 const startupArgMode = sessionModeFromArgv(process.argv);
 let safeMode = startupArgMode.safeMode;
@@ -573,7 +576,10 @@ function reconcileHotkeys(): string[] {
     want(
       library.settings.panicHotkey,
       'panic',
-      () => getWin()?.webContents.send('sound:stop'),
+      () => {
+        getWin()?.webContents.send('sound:stop');
+        deckBridge?.broadcastPanic();
+      },
       `Stop everything (${library.settings.panicHotkey})`,
     );
   }
@@ -1140,6 +1146,17 @@ if (!app.requestSingleInstanceLock()) {
       log,
     });
     whatsNew.registerIpc();
+    if (process.env.SIDETONE_DECK_BRIDGE !== '0') {
+      const bridge = createDeckBridge({
+        userData: app.getPath('userData'),
+        log,
+        onPlaySound: (soundId) => getWin()?.webContents.send('sound:trigger', soundId),
+      });
+      deckBridge = bridge;
+      void bridge
+        .start()
+        .catch((err) => log(`[bridge] could not start: ${(err as Error).message}`));
+    }
     await ensureLinuxSink();
     setDeck(
       createDeck({
@@ -1147,7 +1164,11 @@ if (!app.requestSingleInstanceLock()) {
         appVersion: app.getVersion(),
         log,
         onState: (snapshot) => getWin()?.webContents.send('deck:state', snapshot),
-        onAction: (action) => getWin()?.webContents.send('deck:action', action),
+        onAction: (action) => {
+          const forward = () => getWin()?.webContents.send('deck:action', action);
+          if (deckBridge) deckBridge.handleDeckAction(action, forward);
+          else forward();
+        },
       }),
     );
     if (startupInputWatcher) await createStartupWindow();
@@ -1191,6 +1212,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on('will-quit', () => {
+    deckBridge?.close();
+    deckBridge = null;
     themeService = null;
     themeCssStore = null;
     autoBackups?.stop();
